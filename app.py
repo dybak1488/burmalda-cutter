@@ -493,7 +493,12 @@ LLM_PROVIDERS = {
     },
 }
 DEFAULT_LLM_PROVIDER = "Groq — llama-3.3-70b (бесплатно)"
-LLM_TIMEOUT_SECONDS = 120
+# One request must fit a local 8B model, including the cold load of the weights on the
+# very first call; cloud models answer far below this ceiling anyway
+LLM_TIMEOUT_SECONDS = 90
+# Total time the LLM stage may spend: cloud answers fast, a local model needs minutes
+LLM_CLOUD_BUDGET_SECONDS = 60
+LLM_LOCAL_BUDGET_SECONDS = 300
 # AI pacing: the model may cut up to this much dead air from either edge of a fragment
 MAX_TRIM_SECONDS = 10.0
 MIN_CLIP_SECONDS = 12.0
@@ -503,10 +508,19 @@ LLM_MAX_CANDIDATES = 48
 LLM_SHORTLIST_BUCKET_SECONDS = 600.0
 # Local models (Ollama/qwen3) have a tiny default context and answer only the first couple
 # of items of a big prompt, so they get small batches and explicit context/output options.
-LLM_LOCAL_BATCH_SIZE = 4
-LLM_LOCAL_NUM_CTX = 8192
-LLM_LOCAL_NUM_PREDICT = 2048
+# Two fragments per request keep the generated JSON short enough for 15-25 s on CPU.
+LLM_LOCAL_BATCH_SIZE = 2
+# 48 fragments would keep a local 8B model busy for half an hour: the local shortlist is shorter
+LLM_LOCAL_MAX_CANDIDATES = 16
+LLM_LOCAL_NUM_CTX = 4096
+LLM_LOCAL_NUM_PREDICT = 768
+# Prompt prefix is what burns CPU/VRAM at prefill, so local context windows are cut close to
+# the fragment; cloud models keep the full ±20 seconds they were tuned for.
+LLM_LOCAL_CONTEXT_CHARS = 140
 LLM_RETRY_BATCH_SIZE = 2
+# Two empty answers in a row mean the provider is down: hammering it with the rest of the
+# shortlist only burns the budget, so the stage stops and math scoring takes over
+LLM_MAX_CONSECUTIVE_FAILURES = 2
 # Fragments the model never scored are dropped instead of being rendered by math score
 LLM_DROP_UNEVALUATED = True
 # Instant ad guard that needs no model at all: text + ±15 seconds around the fragment
@@ -761,7 +775,7 @@ def _call_ollama_native(base_url: str, model: str, system_prompt: str, user_prom
 
 
 def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
-                  timeout: int = LLM_TIMEOUT_SECONDS, error_sink=None):
+                  timeout: int = LLM_TIMEOUT_SECONDS, error_sink=None, deadline=None):
     """One chat completion, returns the parsed JSON or None.
 
     Groq, Cerebras and Gemini speak OpenAI-compatible HTTP; a local Ollama server is asked
@@ -773,6 +787,10 @@ def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
         if error_sink is not None:
             error_sink.append(message)
 
+    def _expired(margin: float = 0.0) -> bool:
+        # a retry that starts with no time left only burns the caller's budget
+        return deadline is not None and time.time() + margin >= deadline
+
     if not base_url:
         _note("не задан base_url провайдера")
         return None
@@ -780,10 +798,24 @@ def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
     local = _is_local_endpoint(base_url)
     system_prompt = LLM_SYSTEM_PROMPT + ("\n\n/no_think" if local else "")
 
+    if STOP_EVENT.is_set():
+        _note("остановлено пользователем")
+        return None
+    if _expired():
+        _note("бюджет времени LLM-этапа исчерпан")
+        return None
+
     if local:
-        native = _call_ollama_native(base_url, model, system_prompt, user_prompt, timeout)
+        native_timeout = timeout if deadline is None else max(
+            2, min(timeout, int(deadline - time.time())))
+        native = _call_ollama_native(base_url, model, system_prompt, user_prompt, native_timeout)
         if native is not None:
             return native
+        # the native endpoint just ate the remaining time: the compat retry would only
+        # burn another timeout out of the stage budget
+        if _expired(margin=2.0):
+            _note("бюджет времени LLM-этапа исчерпан")
+            return None
 
     body = {
         "model": model,
@@ -802,6 +834,17 @@ def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
         headers["Authorization"] = "Bearer " + api_key
 
     for attempt in range(3):
+        # a retry is another half-minute of CPU: never start one after a stop request
+        if STOP_EVENT.is_set():
+            _note("остановлено пользователем")
+            return None
+        # two seconds of margin: a request that cannot finish inside the budget is useless
+        if _expired(margin=2.0):
+            _note("бюджет времени LLM-этапа исчерпан")
+            return None
+        attempt_timeout = timeout
+        if deadline is not None:
+            attempt_timeout = max(2, min(timeout, int(deadline - time.time())))
         try:
             request = urllib.request.Request(
                 base_url,
@@ -809,7 +852,7 @@ def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with urllib.request.urlopen(request, timeout=attempt_timeout) as response:
                 payload = json.loads(response.read().decode("utf-8"))
             try:
                 content = payload["choices"][0]["message"]["content"] or ""
@@ -846,8 +889,27 @@ def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
     return None
 
 
-def _build_llm_prompt(items) -> str:
-    """User part of the prompt: every candidate with [before] / [target] / [after]."""
+def _trim_llm_context(text, limit=LLM_LOCAL_CONTEXT_CHARS, keep="before"):
+    """Cuts a context window to `limit` characters, keeping the side next to the fragment."""
+    text = " ".join((text or "").split())
+    if len(text) <= limit:
+        return text
+    if keep == "before":
+        return "…" + text[-limit:]
+    return text[:limit] + "…"
+
+
+def llm_shortlist_limit(local: bool) -> int:
+    """How many fragments to score: a local 8B model gets fewer than a cloud model."""
+    return LLM_LOCAL_MAX_CANDIDATES if local else LLM_MAX_CANDIDATES
+
+
+def _build_llm_prompt(items, local=False) -> str:
+    """User part of the prompt: every candidate with [before] / [target] / [after].
+
+    A local model pays for every prompt token at prefill, so its context windows are cut to
+    LLM_LOCAL_CONTEXT_CHARS around the fragment. Cloud prompts stay exactly as before.
+    """
     lines = [
         "Фрагменты стрима. У каждого: время, [before] — контекст до (±20 секунд), "
         "[target] — сам фрагмент, [after] — контекст после.",
@@ -855,10 +917,15 @@ def _build_llm_prompt(items) -> str:
         "",
     ]
     for item in items:
+        before = item.get("context_before") or ""
+        after = item.get("context_after") or ""
+        if local:
+            before = _trim_llm_context(before, keep="before")
+            after = _trim_llm_context(after, keep="after")
         lines.append("[%d] %s (%.0f c)" % (item["id"], item["timecode"], item["duration"]))
-        lines.append("[before] " + (item.get("context_before") or "—"))
+        lines.append("[before] " + (before or "—"))
         lines.append("[target] " + item["text"])
-        lines.append("[after] " + (item.get("context_after") or "—"))
+        lines.append("[after] " + (after or "—"))
         lines.append("")
     lines.append('Ответь только JSON: {"items":[{"id":1,"score":0,"is_ad":false,'
                  '"title":"","trim_start_offset":0.0,"trim_end_offset":0.0}]}')
@@ -1020,12 +1087,17 @@ def apply_verdict_trim(candidate, verdict, min_duration=MIN_CLIP_SECONDS):
     return candidate
 
 
-def apply_llm_scores(settings: dict, candidates) -> dict:
+def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
     """Hard ad pre-filter + cache + LLM verdicts, with retries for half-answered batches.
 
     settings: {base_url, api_key, model, label, local}. Local models are queried in small
     batches and every unanswered candidate is retried in pairs, so a short answer never
     leaves a fragment unverified.
+
+    The whole stage runs against a deadline (LLM_LOCAL_BUDGET_SECONDS on a local endpoint,
+    LLM_CLOUD_BUDGET_SECONDS otherwise): once it passes, or the user hits Stop, no new batch
+    starts and whatever was already scored is returned. status_cb gets a one-line progress
+    string before every batch, so the UI plate can show live movement.
     """
     model = (settings.get("model") or "").strip()
     base_url = (settings.get("base_url") or "").strip()
@@ -1069,14 +1141,51 @@ def apply_llm_scores(settings: dict, candidates) -> dict:
     # unique candidate indices (not attempts) that ever got an unusable answer
     invalid_candidates = set()
 
+    budget = LLM_LOCAL_BUDGET_SECONDS if local else LLM_CLOUD_BUDGET_SECONDS
+    deadline = time.time() + max(1.0, float(budget))
+    total_candidates = len(pending)
+
+    def stop_requested():
+        return STOP_EVENT.is_set()
+
+    def time_is_up(margin=2.0):
+        # starting a request with less than a couple of seconds left only overshoots the
+        # budget: the timeout cannot even cover a short answer
+        return time.time() + margin >= deadline
+
+    def out_of_budget(margin=2.0):
+        return stop_requested() or time_is_up(margin)
+
+    def report(message):
+        if status_cb is None:
+            return
+        try:
+            status_cb(message)
+        except Exception:
+            pass                    # a broken UI callback must never stop the scoring
+
+    failures = 0
+
     def evaluate(entries, size=None):
         """Sends entries in batches and returns those the model did not answer."""
+        nonlocal failures
         unanswered = []
         if size:
             groups = [entries[i:i + size] for i in range(0, len(entries), size)]
         else:
             groups = _chunk_candidates(entries)
-        for group in groups:
+        for position, group in enumerate(groups):
+            if out_of_budget():
+                summary["stopped"] = stop_requested()
+                if time_is_up(2.0):
+                    summary["deadline_hit"] = True
+                for rest in groups[position:]:
+                    unanswered.extend(rest)
+                break
+            done = summary["evaluated"] + summary["from_cache"] + summary["prefiltered"]
+            report("батч %d/%d, оценено %d/%d, осталось %.0f с"
+                   % (position + 1, len(groups), done, total_candidates,
+                      max(0.0, deadline - time.time())))
             items = []
             for local_id, (index, _cache_text) in enumerate(group, start=1):
                 candidate = candidates[index]
@@ -1090,8 +1199,10 @@ def apply_llm_scores(settings: dict, candidates) -> dict:
                 })
             summary["requested"] += len(group)
             try:
-                result = call_llm_json(base_url, api_key, model, _build_llm_prompt(items),
-                                       error_sink=error_sink)
+                result = call_llm_json(
+                    base_url, api_key, model, _build_llm_prompt(items, local=local),
+                    timeout=max(3, min(LLM_TIMEOUT_SECONDS, int(deadline - time.time()))),
+                    error_sink=error_sink, deadline=deadline)
             except Exception:
                 # a broken provider answer must never kill the whole video run
                 unanswered.extend(group)
@@ -1099,8 +1210,15 @@ def apply_llm_scores(settings: dict, candidates) -> dict:
 
             if not isinstance(result, dict):
                 # no answer at all (network, quota) — retried, not counted as a broken format
+                failures += 1
                 unanswered.extend(group)
+                if failures >= LLM_MAX_CONSECUTIVE_FAILURES:
+                    summary["provider_down"] = True
+                    for rest in groups[position + 1:]:
+                        unanswered.extend(rest)
+                    break
                 continue
+            failures = 0
 
             entries = result.get("items")
             if not isinstance(entries, list):
@@ -1138,20 +1256,42 @@ def apply_llm_scores(settings: dict, candidates) -> dict:
         return unanswered
 
     remaining = pending
-    if remaining:
-        remaining = evaluate(remaining, LLM_LOCAL_BATCH_SIZE if local else None)
-    if remaining:
+    batch_size = LLM_LOCAL_BATCH_SIZE if local else None
+    if remaining and not out_of_budget():
+        remaining = evaluate(remaining, batch_size)
+    # local batches are already pairs: a retry pass of the same size would only burn the budget
+    if (remaining and not out_of_budget() and not summary.get("provider_down")
+            and (batch_size or 10 ** 6) > LLM_RETRY_BATCH_SIZE):
         # the model answered only part of a batch: retry the rest two at a time
         remaining = evaluate(remaining, LLM_RETRY_BATCH_SIZE)
-    if remaining:
+    if remaining and not out_of_budget() and not summary.get("provider_down"):
         remaining = evaluate(remaining, 1)
 
+    summary["budget_seconds"] = budget
     summary["skipped"] = len(remaining)
+    summary["stopped"] = bool(summary.get("stopped")) or stop_requested()
+    # "остановлено по бюджету" — это про часы, а не про кнопку Стоп
+    summary["budget_hit"] = (bool(summary.get("deadline_hit")) or time_is_up(0.0)) \
+        and bool(remaining) and not summary["stopped"]
     summary["invalid"] = len(invalid_candidates)
     summary["ads"] = sum(1 for c in candidates if (c.get("llm") or {}).get("is_ad"))
-    summary["ok"] = (summary["evaluated"] + summary["from_cache"] + summary["prefiltered"]) > 0
+    # only real verdicts count: one stop-phrase hit is not a working LLM stage, otherwise
+    # process_video would treat "не успели оценить" as "всё оказалось рекламой"
+    scored = summary["evaluated"] + summary["from_cache"]
+    summary["ok"] = scored > 0
     if not summary["ok"]:
-        if summary["invalid"] and not error_sink:
+        if summary["skipped"] and not scored:
+            # name the real reason: the clock ran out, or the provider never answered
+            if summary.get("budget_hit"):
+                summary["error"] = ("модель не оценила ни одного кандидата: %d фрагм. "
+                                    "не успели за %d с бюджета"
+                                    % (summary["skipped"], budget))
+            else:
+                summary["error"] = ("модель не оценила ни одного кандидата (%d фрагм. без "
+                                    "оценки): %s"
+                                    % (summary["skipped"], error_sink[-1] if error_sink
+                                       else "модель не вернула ответ"))
+        elif summary["invalid"] and not error_sink:
             summary["error"] = ("модель вернула некорректные ответы (%d фрагм.)"
                                 % summary["invalid"])
         else:
@@ -3404,8 +3544,12 @@ def process_video(
             print("[llm] " + llm_status)
 
         if use_llm and (api_key or local_endpoint):
+            llm_budget = (LLM_LOCAL_BUDGET_SECONDS if local_endpoint
+                          else LLM_CLOUD_BUDGET_SECONDS)
             yield emit_step(3, "🤖", "LLM-отбор лучших моментов (%s)" % llm_label,
-                            "Модель оценивает вирусность, режет воду по краям и отсеивает рекламу.", 62)
+                            "Кандидатов: %d, бюджет этапа %d с. Модель оценивает вирусность, "
+                            "режет воду по краям и отсеивает рекламу."
+                            % (llm_shortlist_limit(local_endpoint), llm_budget), 62)
             progress(0.62, desc="LLM-отбор моментов (%s)..." % llm_label)
             sentence_clips = find_sentence_clips(
                 words=words,
@@ -3423,18 +3567,25 @@ def process_video(
             # stream so the LLM sees the best moment of every 10-minute bucket
             merged = _deduplicate_candidates(sentence_clips + action_clips())
             shortlist = select_stratified_shortlist(
-                merged, total_duration=effective_duration, limit=LLM_MAX_CANDIDATES)
+                merged, total_duration=effective_duration,
+                limit=llm_shortlist_limit(local_endpoint))
 
             if shortlist:
+                llm_note = {"text": ""}
+
+                def on_llm_status(message, _note=llm_note):
+                    _note["text"] = message
+
                 summary = yield from run_with_heartbeat(
                     lambda: apply_llm_scores(
                         {"base_url": base_url, "api_key": api_key, "model": model,
                          "label": llm_label, "local": local_endpoint},
-                        shortlist),
+                        shortlist, status_cb=on_llm_status),
                     lambda elapsed: emit_step(
                         3, "🤖", "LLM-отбор лучших моментов (%s)" % llm_label,
-                        "Модель уже думает %.0f с: оценивает вирусность, режет воду по краям "
-                        "и отсеивает рекламу." % elapsed, 62),
+                        "%s — %.0f с из %d с бюджета."
+                        % (llm_note["text"] or "первый запрос к модели", elapsed, llm_budget),
+                        62),
                 )
             else:
                 summary = {"ok": False, "evaluated": 0, "from_cache": 0, "requested": 0,
@@ -3485,6 +3636,15 @@ def process_video(
                        summary["ads"], summary["prefiltered"], summary["skipped"],
                        len(clips_meta))
                 )
+                if summary.get("skipped") and summary.get("stopped"):
+                    llm_status += (" Остановлено пользователем: оценено %d из %d, остальные "
+                                   "фрагменты в модель не отправлялись."
+                                   % (summary["evaluated"], len(shortlist)))
+                elif summary.get("budget_hit"):
+                    llm_status += (" Этап остановлен по бюджету времени (%d с): оценено %d из %d, "
+                                   "остальные фрагменты пропущены."
+                                   % (summary.get("budget_seconds", llm_budget),
+                                      summary["evaluated"], len(shortlist)))
                 if summary.get("invalid"):
                     llm_status += (" Фрагментов с битым ответом модели: %d (перепроверены)."
                                    % summary["invalid"])
@@ -3499,8 +3659,15 @@ def process_video(
             clips_meta = math_clips()
 
         if not clips_meta and llm_ok:
-            yield (llm_status + "<br>Все кандидаты отсеяны как рекламные вставки. "
-                   "Отключите LLM-отбор или расширьте интервал."), []
+            if summary.get("skipped"):
+                yield (llm_status + "<br>Оценённые фрагменты отсеяны как реклама, а %d "
+                       "кандидатов не успели пройти оценку за %d с бюджета LLM. Увеличьте "
+                       "бюджет, уменьшите число кандидатов или расширьте интервал."
+                       % (summary["skipped"],
+                          summary.get("budget_seconds", LLM_LOCAL_BUDGET_SECONDS))), []
+            else:
+                yield (llm_status + "<br>Все кандидаты отсеяны как рекламные вставки. "
+                       "Отключите LLM-отбор или расширьте интервал."), []
             return
 
         if not clips_meta:

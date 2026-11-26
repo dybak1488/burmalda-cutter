@@ -133,7 +133,8 @@ class ApplyScoresTests(unittest.TestCase):
 
     def _stub(self, answers):
         """answers(ids) → payload; пишет тексты во временный кеш."""
-        def fake(base_url, api_key, model, prompt, timeout=120, error_sink=None):
+        def fake(base_url, api_key, model, prompt, timeout=120, error_sink=None,
+                 deadline=None):
             ids = [int(match) for match in re.findall(r"^\[(\d+)\]", prompt, flags=re.M)]
             return answers(ids)
         app.call_llm_json = fake
