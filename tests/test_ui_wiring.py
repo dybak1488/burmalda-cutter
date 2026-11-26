@@ -33,7 +33,9 @@ EXPECTED_WIRING = [
     ("webcam_face_center", "Checkbox"),
     ("subtitle_style", "Dropdown"),
     ("subtitle_font_size", "Slider"),
+    ("show_hook_title", "Checkbox"),
     ("whisper_language", "Dropdown"),
+    ("jump_cuts", "Checkbox"),
     ("use_llm", "Checkbox"),
     ("llm_provider", "Dropdown"),
     ("llm_model", "Textbox"),
@@ -82,9 +84,10 @@ class ProcessVideoSignatureTests(unittest.TestCase):
         widgets = click_inputs()
         for name, widget in zip(params, widgets):
             if type(widget).__name__ == "Checkbox":
-                self.assertIn(name, {"webcam_face_center", "use_llm"},
+                self.assertIn(name, {"webcam_face_center", "use_llm", "jump_cuts",
+                                     "show_hook_title"},
                               "чекбокс подан в параметр %r" % name)
-            if name in {"webcam_face_center", "use_llm"}:
+            if name in {"webcam_face_center", "use_llm", "jump_cuts", "show_hook_title"}:
                 self.assertEqual(type(widget).__name__, "Checkbox",
                                  "в параметр %r подан %s" % (name, type(widget).__name__))
 
@@ -128,7 +131,9 @@ class ProcessVideoCallTests(unittest.TestCase):
             webcam_face_center=False,
             subtitle_style="Hormozi (жёлтый акцент)",
             subtitle_font_size=68,
+            show_hook_title=True,
             whisper_language="Русский (ru)",
+            jump_cuts=False,
             use_llm=True,
             llm_provider="Groq — llama-3.3-70b (бесплатно)",
             llm_model="llama-3.3-70b-versatile",

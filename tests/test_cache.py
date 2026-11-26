@@ -119,10 +119,28 @@ class LlmCacheKeyTests(unittest.TestCase):
         model, provider = "test-model", "https://example.invalid/v1"
         path = app._llm_cache_path(model, text, provider)
         try:
-            app.save_llm_verdict(model, text, {"score": 42, "is_ad": False, "title": "Привет"},
-                                 provider=provider)
-            self.assertEqual(app.load_llm_verdict(model, text, provider),
-                             {"score": 42, "is_ad": False, "title": "Привет"})
+            verdict = {"score": 42, "is_ad": False, "title": "Привет",
+                       "trim_start_offset": 1.5, "trim_end_offset": 0.5}
+            app.save_llm_verdict(model, text, verdict, provider=provider)
+            self.assertEqual(app.load_llm_verdict(model, text, provider), verdict)
+        finally:
+            if os.path.isfile(path):
+                os.remove(path)
+
+    def test_verdict_saved_before_trim_offsets_still_loads(self):
+        """Кеш, записанный до появления trim_*, читается с нулевыми подрезками."""
+        text = "старый вердикт %s" % uuid.uuid4().hex
+        model, provider = "test-model", "https://example.invalid/v1"
+        path = app._llm_cache_path(model, text, provider)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"version": app.LLM_CACHE_VERSION, "score": 55,
+                           "is_ad": False, "title": "Старый"}, handle)
+            loaded = app.load_llm_verdict(model, text, provider)
+            self.assertEqual(loaded["score"], 55)
+            self.assertEqual(loaded["trim_start_offset"], 0.0)
+            self.assertEqual(loaded["trim_end_offset"], 0.0)
         finally:
             if os.path.isfile(path):
                 os.remove(path)
