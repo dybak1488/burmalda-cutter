@@ -1661,13 +1661,19 @@ _WHISPER_MODEL = None
 _WHISPER_LOCK = threading.Lock()
 
 
+def whisper_cpu_threads() -> int:
+    """Decoder threads: a long stream must use every core the machine has, not the default 4."""
+    return max(4, os.cpu_count() or 4)
+
+
 def get_whisper_model():
     """Loads the Whisper model once per process instead of rebuilding it on every run."""
     global _WHISPER_MODEL
     with _WHISPER_LOCK:
         if _WHISPER_MODEL is None:
             _WHISPER_MODEL = WhisperModel(WHISPER_MODEL_NAME, device="cpu",
-                                          compute_type=WHISPER_COMPUTE_TYPE)
+                                          compute_type=WHISPER_COMPUTE_TYPE,
+                                          cpu_threads=whisper_cpu_threads())
     return _WHISPER_MODEL
 
 
@@ -1685,9 +1691,13 @@ def transcribe_audio(wav_path: str, language: str = WHISPER_LANGUAGE,
         return [], [], 0.0
     model = get_whisper_model()
     chosen_language = language if language else None
+    # vad_filter drops the silence between calls, screams and cutscenes: on a 20+ minute
+    # stream that is most of the audio, and decoding it is what made CPU transcription crawl.
     segments_generator, info = model.transcribe(wav_path, word_timestamps=True,
                                                 language=chosen_language,
-                                                initial_prompt=initial_prompt or None)
+                                                initial_prompt=initial_prompt or None,
+                                                vad_filter=True,
+                                                vad_parameters={"min_silence_duration_ms": 500})
     
     words = []
     segments = []
@@ -3089,6 +3099,66 @@ def get_unique_output_path(output_dir: str, prefix: str, extension: str = ".mp4"
     return candidate
 
 
+PROCESS_STEPS = 4
+
+
+def render_step_status(step, total, icon, title, detail="", percent=None):
+    """HTML plate of the current pipeline step.
+
+    Every long stage of process_video starts with one of these yields: Gradio keeps the
+    browser connection alive only while the generator produces values, and a 20+ minute
+    source used to leave it silent for minutes, which the page reported as a reload.
+    """
+    total = max(1, int(total))
+    step = max(1, min(int(step), total))
+    if percent is None:
+        percent = 100.0 * (step - 1) / total
+    percent = max(0.0, min(100.0, float(percent)))
+
+    detail_html = ""
+    if detail:
+        detail_html = ('<div style="color:#94a3b8; font-size:13px; line-height:1.45; '
+                       'margin-top:4px;">%s</div>' % html.escape(str(detail)))
+    bar_html = (
+        '<div style="height:4px; background:#1e293b; border-radius:2px; margin-top:10px;">'
+        '<div style="height:4px; width:%.1f%%; background:linear-gradient(90deg,#22c55e,#6366f1);'
+        ' border-radius:2px;"></div></div>' % percent
+    )
+    return (
+        '<div style="background:#0f172a; border:1px solid #334155; border-left:4px solid #22c55e;'
+        ' border-radius:10px; padding:14px 18px; color:#e2e8f0; font-size:15px; line-height:1.4;">'
+        '<div style="font-weight:600;">%s Шаг %d/%d: %s</div>%s%s</div>'
+        % (icon, step, total, html.escape(str(title)), detail_html, bar_html)
+    )
+
+
+def run_with_heartbeat(task, make_banner, interval=5.0):
+    """Generator: runs task() in a worker thread, yielding a fresh plate every `interval` s.
+
+    Whisper over a 20-minute stream and an LLM pass over 48 candidates take minutes: a
+    generator silent that long is exactly what the browser showed as a dead page. The task
+    result is returned through `yield from run_with_heartbeat(...)`.
+    """
+    box = {}
+
+    def worker():
+        try:
+            box["value"] = task()
+        except BaseException as exc:      # noqa: BLE001 - re-raised on the caller's thread
+            box["error"] = exc
+
+    thread = threading.Thread(target=worker, daemon=True)
+    started = time.time()
+    thread.start()
+    while thread.is_alive():
+        thread.join(interval)
+        if thread.is_alive():
+            yield make_banner(time.time() - started)
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
 def process_video(
     video_file,
     local_path_input,
@@ -3167,7 +3237,15 @@ def process_video(
     def collect_files(clip_results):
         return [r["path"] for r in clip_results if r["path"].startswith(output_dir)]
 
+    def emit_step(step, icon, title, detail="", percent=None):
+        # finished clips stay downloadable while the banner of the next step is on screen
+        return (render_step_status(step, PROCESS_STEPS, icon, title, detail, percent),
+                collect_files(results))
+
     try:
+        yield emit_step(1, "⏳", "Подготовка исходника",
+                        "Проверяю файл и, если нужно, готовлю рабочую копию — на больших "
+                        "записях это занимает время.", 2)
         working_video = prepare_working_video(raw_path, local_path_input, temp_dir)
 
         if STOP_EVENT.is_set():
@@ -3202,6 +3280,8 @@ def process_video(
         cached = load_analysis_cache(fingerprint, extract_start, extract_duration,
                                      language=language)
         if cached is None:
+            yield emit_step(1, "⏳", "Извлечение аудио и анализ движения",
+                            "Считаю громкость по секундам и движение в кадре.", 8)
             temp_wav = os.path.join(temp_dir, "audio.wav")
             extract_audio(working_video, temp_wav, start_time=extract_start, duration=extract_duration)
 
@@ -3216,9 +3296,20 @@ def process_video(
                 return
 
             # Step 3: RMS Volume Analysis & Transcription
+            yield emit_step(2, "🎙", "Транскрибация речи (Whisper)",
+                            "Модель %s, %s, %d потоков CPU. VAD пропускает тишину и тихие "
+                            "участки — на CPU это в 2–3 раза быстрее."
+                            % (WHISPER_MODEL_NAME, WHISPER_COMPUTE_TYPE,
+                               whisper_cpu_threads()), 25)
             progress(0.3, desc="Транскрибация и анализ динамики...")
             rms_per_sec = compute_rms_per_second(temp_wav)
-            words, segments, duration = transcribe_audio(temp_wav, language=language)
+            words, segments, duration = yield from run_with_heartbeat(
+                lambda: transcribe_audio(temp_wav, language=language),
+                lambda elapsed: emit_step(
+                    2, "🎙", "Транскрибация речи (Whisper)",
+                    "Идёт %.0f с. VAD пропускает тишину и тихие участки — на CPU это в 2–3 "
+                    "раза быстрее распознавания «как есть»." % elapsed, 25),
+            )
 
             if STOP_EVENT.is_set():
                 yield "🛑 Бурмалда остановлена пользователем.", []
@@ -3229,6 +3320,8 @@ def process_video(
                                 language=language)
         else:
             words, segments, rms_per_sec, visual_motion_per_sec, duration = cached
+            yield emit_step(2, "🎙", "Анализ восстановлен из кэша",
+                            "Транскрибация не нужна: этот источник и интервал уже разобраны.", 55)
             progress(0.55, desc="Анализ восстановлен из кэша")
 
         if has_manual_range:
@@ -3245,6 +3338,8 @@ def process_video(
             effective_duration = duration
 
         # Step 4: Find juicy moments — sentence-aligned + LLM when available, math otherwise
+        yield emit_step(3, "🤖", "Поиск и отбор лучших моментов",
+                        "Кандидаты по границам фраз, аудио-пикам и движению в кадре.", 60)
         progress(0.6, desc="Поиск сочных моментов...")
         range_min_limit = r_start if has_manual_range else 0.0
         range_max_limit = effective_duration
@@ -3309,6 +3404,8 @@ def process_video(
             print("[llm] " + llm_status)
 
         if use_llm and (api_key or local_endpoint):
+            yield emit_step(3, "🤖", "LLM-отбор лучших моментов (%s)" % llm_label,
+                            "Модель оценивает вирусность, режет воду по краям и отсеивает рекламу.", 62)
             progress(0.62, desc="LLM-отбор моментов (%s)..." % llm_label)
             sentence_clips = find_sentence_clips(
                 words=words,
@@ -3329,10 +3426,16 @@ def process_video(
                 merged, total_duration=effective_duration, limit=LLM_MAX_CANDIDATES)
 
             if shortlist:
-                summary = apply_llm_scores(
-                    {"base_url": base_url, "api_key": api_key, "model": model,
-                     "label": llm_label, "local": local_endpoint},
-                    shortlist)
+                summary = yield from run_with_heartbeat(
+                    lambda: apply_llm_scores(
+                        {"base_url": base_url, "api_key": api_key, "model": model,
+                         "label": llm_label, "local": local_endpoint},
+                        shortlist),
+                    lambda elapsed: emit_step(
+                        3, "🤖", "LLM-отбор лучших моментов (%s)" % llm_label,
+                        "Модель уже думает %.0f с: оценивает вирусность, режет воду по краям "
+                        "и отсеивает рекламу." % elapsed, 62),
+                )
             else:
                 summary = {"ok": False, "evaluated": 0, "from_cache": 0, "requested": 0,
                            "ads": 0, "prefiltered": 0, "skipped": 0, "invalid": 0,
@@ -3408,9 +3511,18 @@ def process_video(
         total_found = len(clips_meta)
         target_w, target_h = FORMAT_RESOLUTIONS.get(clip_format, (1080, 1920))
 
+        yield emit_step(4, "🎬", "Найдено %d клипов, рендер клипа 1/%d"
+                        % (total_found, total_found),
+                        "Кроп по лицам, субтитры, хук-заголовок, нормализация звука.", 65)
+
         for idx, clip_info in enumerate(clips_meta, start=1):
             if STOP_EVENT.is_set():
                 break
+
+            yield emit_step(4, "🎬", "Рендер клипа %d/%d (score %s)"
+                            % (idx, total_found, clip_info["score"]),
+                            "Кадр %.1f–%.1f с." % (clip_info["start"], clip_info["end"]),
+                            65.0 + 33.0 * (idx - 1) / max(1, total_found))
 
             def clip_progress(fraction, idx=idx, total=total_found, score=clip_info["score"]):
                 done = (idx - 1 + max(0.0, min(1.0, fraction))) / max(1, total)
@@ -3845,6 +3957,32 @@ with gr.Blocks(title="Opus Clip Local — Автоматическая наре�
         cancels=[cut_event]
     )
 
+
+def build_launch_kwargs(output_directory):
+    """launch() arguments: local-only server, no file-size cap, no autoreload.
+
+    Gradio caps uploaded and served files (100 MB by default in some builds) — a 20+ minute
+    1080p stream is far above that, so the limit is lifted explicitly. Autoreload is not a
+    launch() argument in Gradio 6.x at all (it lives in the `gradio --watch` CLI wrapper), so
+    it is switched off only where an older build exposes a `reload` flag.
+    """
+    kwargs = {
+        "server_name": "127.0.0.1",
+        "server_port": 7860,
+        "share": False,
+        "allowed_paths": [output_directory],
+    }
+    params = inspect.signature(demo.launch).parameters
+    if "css" in params:
+        # Gradio 6 moved the custom CSS from Blocks(...) to launch(...); 4.x has no such arg
+        kwargs["css"] = CUSTOM_CSS
+    if "max_file_size" in params:
+        kwargs["max_file_size"] = None          # None — без ограничения размера
+    if "reload" in params:
+        kwargs["reload"] = False
+    return kwargs
+
+
 if __name__ == "__main__":
     output_directory = os.path.join(CURRENT_DIR, "output")
     os.makedirs(output_directory, exist_ok=True)
@@ -3859,15 +3997,7 @@ if __name__ == "__main__":
     if removed_cache:
         print(f"Убрано старых файлов из .cache: {removed_cache}")
 
-    launch_kwargs = {
-        "server_name": "127.0.0.1",
-        "server_port": 7860,
-        "share": False,
-        "allowed_paths": [output_directory],
-    }
-    # Gradio 6 moved the custom CSS from Blocks(...) to launch(...); older 4.x builds
-    # do not accept it there, so pass it only when the signature supports it.
-    if "css" in inspect.signature(demo.launch).parameters:
-        launch_kwargs["css"] = CUSTOM_CSS
-
-    demo.queue().launch(**launch_kwargs)
+    # One job at a time: two parallel renders on a long stream fight for the CPU and
+    # memory, which is exactly when the page starts timing out.
+    demo.queue(default_concurrency_limit=1, status_update_rate="auto").launch(
+        **build_launch_kwargs(output_directory))
