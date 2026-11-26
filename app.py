@@ -49,6 +49,15 @@ WHISPER_LANGUAGE_CHOICES = {
     "Английский (en)": "en",
 }
 DEFAULT_WHISPER_LANGUAGE = "Русский (ru)"
+# Seeding Whisper with the streamer lexicon keeps game slang from turning into random
+# Russian words: it is part of the analysis signature, so a new lexicon re-transcribes.
+WHISPER_INITIAL_PROMPT = ("CS2, катка, тимейт, хэдшот, будка, рампа, мид, клатч, берсерк, "
+                          "стрим, донат.")
+
+
+def _prompt_key() -> str:
+    """Short hash of the Whisper initial prompt: another lexicon is another transcript."""
+    return hashlib.sha1(WHISPER_INITIAL_PROMPT.encode("utf-8")).hexdigest()[:8]
 # Fingerprint sampling: hashing a multi-GB video fully costs seconds, so we read a few MB
 # evenly spread across the file — an edit in the middle can no longer hide.
 FINGERPRINT_SAMPLE_COUNT = 64
@@ -340,6 +349,7 @@ def analysis_signature(language: str = WHISPER_LANGUAGE) -> str:
         f"cache={CACHE_VERSION}",
         f"whisper={WHISPER_MODEL_NAME}:{WHISPER_COMPUTE_TYPE}",
         f"lang={_language_key(language)}",
+        f"prompt={_prompt_key()}",
         f"keyframes={int(MOTION_KEYFRAMES_ONLY)}",
     ])
 
@@ -1421,11 +1431,43 @@ def compute_visual_motion_per_second(video_path: str, start_time: float = 0.0, d
         return np.array([], dtype=np.float32)
 
 
-def face_center_track(video_path, start_t, end_t):
+def _face_centre_in_source(face, src_size):
+    """Face centre from the downscaled tracking frame, mapped back to source pixels."""
+    scale_x = float(src_size[0]) / float(FACE_TRACK_WIDTH)
+    scale_y = float(src_size[1]) / float(FACE_TRACK_HEIGHT)
+    return ((float(face[0]) + float(face[2]) / 2.0) * scale_x,
+            (float(face[1]) + float(face[3]) / 2.0) * scale_y)
+
+
+def _track_faces(faces, src_size=None, exclude_box=None, min_width=None):
+    """Faces worth following: wide enough and not sitting inside the webcam overlay zone.
+
+    The streamer's self-view is a big, stable, always-present face — the single most
+    attractive target for the tracker, and the wrong one on gameplay footage.
+    """
+    if min_width is None:
+        min_width = FACE_TRACK_WIDTH * FACE_TRACK_MIN_RATIO
+    qualifying = []
+    for face in faces:
+        if float(face[2]) < min_width:
+            continue
+        if exclude_box is not None and src_size:
+            centre_x, centre_y = _face_centre_in_source(face, src_size)
+            box_x, box_y, box_w, box_h = exclude_box
+            if box_x <= centre_x <= box_x + box_w and box_y <= centre_y <= box_y + box_h:
+                continue
+        qualifying.append(face)
+    return qualifying
+
+
+def face_center_track(video_path, start_t, end_t, src_size=None, exclude_box=None):
     """Follows the largest face across the clip: [(t_rel, x_norm), ...] at FACE_TRACK_FPS.
 
     A single ffmpeg pass at FACE_TRACK_WIDTH×FACE_TRACK_HEIGHT is enough for a crop that
     only pans horizontally, and keeps YuNet fast (~15 ms per frame).
+
+    src_size + exclude_box (x, y, w, h in source pixels) describe the webcam overlay: faces
+    detected there belong to the streamer's self-view, not to what the clip is about.
     """
     if not face_detection_available():
         return []
@@ -1474,7 +1516,7 @@ def face_center_track(video_path, start_t, end_t):
             if faces is None or len(faces) == 0:
                 continue
             # a corner webcam overlay is a few percent wide — do not chase it on gameplay
-            qualifying = [f for f in faces if f[2] >= FACE_TRACK_WIDTH * FACE_TRACK_MIN_RATIO]
+            qualifying = _track_faces(faces, src_size=src_size, exclude_box=exclude_box)
             if not qualifying:
                 continue
             total_area = sum(f[2] * f[3] for f in qualifying) or 1.0
@@ -1486,18 +1528,32 @@ def face_center_track(video_path, start_t, end_t):
     return samples
 
 
-def compute_horizontal_tracking_expression(video_path: str, start_t: float, end_t: float) -> str:
+def compute_horizontal_tracking_expression(video_path: str, start_t: float, end_t: float,
+                                           webcam_pos=None, target_w=1080,
+                                           webcam_h=0) -> str:
     """Builds a smooth FFmpeg x-expression that keeps the streamer's face in frame.
 
     Positions come from the local YuNet detector, then a dead-zone + exponential smoothing
     keeps the camera from twitching on head micro-movements. No face at all → centred crop.
+
+    webcam_pos (with the target size) removes the streamer's self-view from the candidates:
+    in the normal crop the overlay is part of the frame, and following it pans the camera
+    away from the gameplay it is supposed to show.
     """
     clip_dur = end_t - start_t
     if clip_dur <= 0:
         return "(iw-ow)/2"
 
+    src_size = None
+    exclude_box = None
+    if webcam_pos and webcam_h:
+        src_size = probe_video_size(video_path)
+        if src_size:
+            exclude_box = webcam_base_box(src_size, webcam_pos, target_w, webcam_h)
+
     try:
-        samples = face_center_track(video_path, start_t, end_t)
+        samples = face_center_track(video_path, start_t, end_t,
+                                    src_size=src_size, exclude_box=exclude_box)
         if not samples:
             return "(iw-ow)/2"
 
@@ -1546,18 +1602,23 @@ def get_whisper_model():
     return _WHISPER_MODEL
 
 
-def transcribe_audio(wav_path: str, language: str = WHISPER_LANGUAGE):
+def transcribe_audio(wav_path: str, language: str = WHISPER_LANGUAGE,
+                     initial_prompt: str = WHISPER_INITIAL_PROMPT):
     """Transcribes audio using faster-whisper with word timestamps.
 
     language stays optional: None lets Whisper auto-detect, which is what gameplay and
     mixed-language streams need. The default is the module-wide WHISPER_LANGUAGE.
+
+    initial_prompt seeds the decoder with stream/game vocabulary, so "клатч", "тимейт" and
+    "хэдшот" survive instead of being "corrected" into unrelated Russian words.
     """
     if STOP_EVENT.is_set():
         return [], [], 0.0
     model = get_whisper_model()
     chosen_language = language if language else None
     segments_generator, info = model.transcribe(wav_path, word_timestamps=True,
-                                                language=chosen_language)
+                                                language=chosen_language,
+                                                initial_prompt=initial_prompt or None)
     
     words = []
     segments = []
@@ -2113,6 +2174,9 @@ FACE_TRACK_MIN_RATIO = 0.08
 
 # breathing room after the last word so the final phrase is not cut mid-syllable
 CLIP_TAIL_SECONDS = 0.6
+# thin band between the webcam block and the game picture in the "webcam on top" layout
+SEPARATOR_HEIGHT = 4
+SEPARATOR_COLOR = "0x0f172a"
 
 # single-pass fallback when measurement fails; the accurate path uses measured_* values
 AUDIO_LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
@@ -2550,21 +2614,13 @@ def render_clip_ffmpeg(
     if probe_has_audio(video_path):
         audio_args = ["-af", build_loudnorm_filter(measure_loudness(video_path, start_t, end_t))]
 
-    if crop_offset == "Авто-трекинг" and clip_format != "16:9":
-        x_expr = compute_horizontal_tracking_expression(video_path, start_t, end_t)
-    elif crop_offset == "Левее":
-        x_expr = "(iw-ow)*0.1"
-    elif crop_offset == "Правее":
-        x_expr = "(iw-ow)*0.9"
-    else:
-        x_expr = "(iw-ow)/2"
-
     use_webcam_layout = layout_mode == "Вебка сверху"
     src_size = None
     face_point = None
-    webcam_h = 0
+    # yuv420p needs even heights, and an even webcam block keeps the stacked frame exact
+    webcam_h = int(round(target_h * (float(webcam_height_pct) / 100.0)))
+    webcam_h -= webcam_h % 2
     if use_webcam_layout:
-        webcam_h = int(round(target_h * (float(webcam_height_pct) / 100.0)))
         src_size = probe_video_size(video_path)
         if webcam_face_center:
             face_point = find_webcam_face(video_path, src_size, webcam_pos, target_w, webcam_h,
@@ -2575,7 +2631,23 @@ def render_clip_ffmpeg(
                 use_webcam_layout = False
 
     if use_webcam_layout:
-        main_h = target_h - webcam_h
+        # The lower frame is the game picture. Horizontal tracking here would pan into the
+        # webcam overlay and show the streamer twice, so the main crop stays centred.
+        x_expr = "(iw-ow)/2"
+    elif crop_offset == "Авто-трекинг" and clip_format != "16:9":
+        # the overlay is part of the frame in a normal crop, so tracking must not chase it
+        x_expr = compute_horizontal_tracking_expression(
+            video_path, start_t, end_t,
+            webcam_pos=webcam_pos, target_w=target_w, webcam_h=webcam_h)
+    elif crop_offset == "Левее":
+        x_expr = "(iw-ow)*0.1"
+    elif crop_offset == "Правее":
+        x_expr = "(iw-ow)*0.9"
+    else:
+        x_expr = "(iw-ow)/2"
+
+    if use_webcam_layout:
+        main_h = target_h - webcam_h - SEPARATOR_HEIGHT
         
         cam_ar = target_w / float(webcam_h)
         main_ar = target_w / float(main_h)
@@ -2604,8 +2676,14 @@ def render_clip_ffmpeg(
                            f"h='min(ih*{WEBCAM_BASE_FRACTION}, iw*{WEBCAM_BASE_FRACTION}/{cam_ar:.4f})':"
                            f"x='{cam_x_expr}':y='{cam_y_expr}',scale={target_w}:{webcam_h},setsar=1[webcam]")
 
-        main_crop = f"[0:v]crop=w='min(iw, ih*{main_ar:.4f})':h='min(ih, iw/{main_ar:.4f})':x='{x_expr}':y='(ih-oh)/2',scale={target_w}:{main_h},setsar=1[main]"
-        vstack_subs = f"[webcam][main]vstack=inputs=2,setsar=1[stacked];[stacked]subtitles='{escaped_ass}'[v]"
+        # the separator is a padded band on top of the main picture: same timestamps as the
+        # video, unlike a separate color source, and the stack height stays exactly target_h
+        main_crop = (f"[0:v]crop=w='min(iw, ih*{main_ar:.4f})':h='min(ih, iw/{main_ar:.4f})'"
+                     f":x='{x_expr}':y='(ih-oh)/2',scale={target_w}:{main_h},setsar=1,"
+                     f"pad={target_w}:{main_h + SEPARATOR_HEIGHT}:0:{SEPARATOR_HEIGHT}"
+                     f":color={SEPARATOR_COLOR}[main]")
+        vstack_subs = (f"[webcam][main]vstack=inputs=2,setsar=1[stacked];"
+                       f"[stacked]subtitles='{escaped_ass}'[v]")
 
         filter_complex_str = f"{webcam_crop};{main_crop};{vstack_subs}"
 
@@ -2618,7 +2696,7 @@ def render_clip_ffmpeg(
             "-map", "[v]",
             "-map", "0:a?",
             "-c:v", "libx264",
-            "-preset", "fast",
+            "-preset", "veryfast",
             "-crf", "22",
             "-c:a", "aac",
             "-b:a", "192k",
@@ -2644,7 +2722,7 @@ def render_clip_ffmpeg(
             "-i", video_path,
             "-vf", vf_filter,
             "-c:v", "libx264",
-            "-preset", "fast",
+            "-preset", "veryfast",
             "-crf", "22",
             "-c:a", "aac",
             "-b:a", "192k",
