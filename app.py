@@ -2685,19 +2685,38 @@ def process_video(
     webcam_face_center,
     subtitle_style,
     subtitle_font_size,
-    use_llm,
-    llm_provider,
-    llm_model,
-    llm_base_url,
-    llm_key_input,
     whisper_language=DEFAULT_WHISPER_LANGUAGE,
+    use_llm=False,
+    llm_provider=None,
+    llm_model="",
+    llm_base_url="",
+    llm_key_input="",
     progress=gr.Progress()
 ):
     """Main pipeline handling video processing step by step with optional manual time range restriction.
 
     This is a generator: it yields (html_feed, files) right after every rendered clip, so
     finished clips show up in the UI one by one instead of only after the whole batch.
+
+    Gradio passes the widget values positionally, so the parameter order below must match
+    inputs=[...] in cut_btn.click(...) one to one (tests/test_ui_wiring.py pins it).
     """
+    # Every text-ish argument is coerced here: a single shifted widget would otherwise put a
+    # bool or a number into a string parameter and fail much later inside .strip() / .startswith().
+    local_path_input = str(local_path_input or "").strip()
+    clip_format = str(clip_format or "9:16").strip() or "9:16"
+    crop_offset = str(crop_offset or "Авто-трекинг").strip()
+    layout_mode = str(layout_mode or "Обычный кроп").strip()
+    webcam_pos = str(webcam_pos or "Верхний левый угол").strip()
+    subtitle_style = str(subtitle_style or DEFAULT_SUBTITLE_STYLE).strip()
+    llm_provider = str(llm_provider or DEFAULT_LLM_PROVIDER).strip()
+    llm_model = str(llm_model or "").strip()
+    llm_base_url = str(llm_base_url or "").strip()
+    llm_key_input = str(llm_key_input or "").strip()
+    language_label = str(whisper_language or "").strip()
+    use_llm = bool(use_llm)
+    webcam_face_center = bool(webcam_face_center)
+
     STOP_EVENT.clear()
     
     raw_path, source_error = resolve_video_source(video_file, local_path_input)
@@ -2705,8 +2724,7 @@ def process_video(
         yield source_error, []
         return
 
-    language = WHISPER_LANGUAGE_CHOICES.get(str(whisper_language or "").strip(),
-                                            WHISPER_LANGUAGE)
+    language = WHISPER_LANGUAGE_CHOICES.get(language_label, WHISPER_LANGUAGE)
 
     output_dir = os.path.join(CURRENT_DIR, "output")
     os.makedirs(output_dir, exist_ok=True)
