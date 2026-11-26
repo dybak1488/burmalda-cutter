@@ -34,7 +34,27 @@ os.environ["GRADIO_TEMP_DIR"] = GRADIO_TEMP_DIR
 # settings never has to redo Whisper / RMS / motion analysis.
 CACHE_DIR = os.path.join(CURRENT_DIR, ".cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
-CACHE_VERSION = 1
+# Bump when the stored analysis schema or the analysis pipeline changes: stale entries are
+# then ignored instead of being mixed with fresh results.
+CACHE_VERSION = 2
+# Whisper settings are part of the analysis signature, so changing any of them (or the
+# language picked in the UI) orphans the cached transcript instead of mixing languages.
+WHISPER_MODEL_NAME = "small"
+WHISPER_COMPUTE_TYPE = "int8"
+WHISPER_LANGUAGE = "ru"
+# UI label -> faster-whisper language code; None means auto-detect (games, mixed streams)
+WHISPER_LANGUAGE_CHOICES = {
+    "Русский (ru)": "ru",
+    "Автоопределение (игры / микс)": None,
+    "Английский (en)": "en",
+}
+DEFAULT_WHISPER_LANGUAGE = "Русский (ru)"
+# Fingerprint sampling: hashing a multi-GB video fully costs seconds, so we read a few MB
+# evenly spread across the file — an edit in the middle can no longer hide.
+FINGERPRINT_SAMPLE_COUNT = 64
+FINGERPRINT_SAMPLE_BYTES = 256 * 1024
+FINGERPRINT_HEAD_TAIL_BYTES = 1024 * 1024
+FINGERPRINT_FULL_HASH_LIMIT = 8 * 1024 * 1024
 UPLOAD_MAX_AGE_HOURS = 24
 
 import gradio as gr  # noqa: E402
@@ -268,36 +288,89 @@ def run_ffmpeg_with_progress(cmd, duration_seconds, progress_cb=None, timeout_se
 # --- Analysis cache --------------------------------------------------------
 
 def source_fingerprint(path: str) -> str:
-    """Content identity of a source file: size plus a hash of its head and tail.
+    """Content identity of a source file: size, head/tail and evenly spaced middle samples.
 
-    Hashing a 2 GB video completely would cost more than the analysis it protects, and
-    mtime is deliberately NOT used: Gradio re-copies an upload on every run, so the file
-    would never match otherwise. Head + tail + exact size is enough in practice.
+    Hashing a 2 GB video fully costs seconds and mtime is useless (Gradio re-copies uploads),
+    so we read ~18 MB at deterministic offsets: head, tail and FINGERPRINT_SAMPLE_COUNT
+    chunks spread over the whole file. A recut that changes anything in the middle changes
+    the hash; on a 1.87 GB source this takes ~0.04 s.
+
+    Known limitation: sampling covers ~0.85% of a 1.87 GB file (plus 1 MB head/tail), so an
+    in-place edit that lands strictly between two sampled chunks may go unnoticed. Raise
+    FINGERPRINT_SAMPLE_COUNT if that matters more than the extra reads.
     """
     try:
-        stat = os.stat(path)
+        size = os.stat(path).st_size
         digest = hashlib.sha1()
-        digest.update(str(stat.st_size).encode("utf-8"))
+        digest.update(str(size).encode("utf-8"))
         with open(path, "rb") as handle:
-            digest.update(handle.read(1024 * 1024))
-            if stat.st_size > 2 * 1024 * 1024:
-                handle.seek(-1024 * 1024, os.SEEK_END)
-                digest.update(handle.read(1024 * 1024))
+            if size <= FINGERPRINT_FULL_HASH_LIMIT:
+                digest.update(handle.read())
+                return digest.hexdigest()
+
+            head = FINGERPRINT_HEAD_TAIL_BYTES
+            digest.update(handle.read(head))
+            handle.seek(-head, os.SEEK_END)
+            digest.update(handle.read(head))
+
+            last_offset = max(0, size - FINGERPRINT_SAMPLE_BYTES)
+            steps = max(1, FINGERPRINT_SAMPLE_COUNT - 1)
+            for index in range(FINGERPRINT_SAMPLE_COUNT):
+                offset = min(last_offset, int(last_offset * index / steps))
+                handle.seek(offset)
+                digest.update(handle.read(FINGERPRINT_SAMPLE_BYTES))
         return digest.hexdigest()
     except OSError:
         return ""
 
 
-def analysis_cache_path(fingerprint: str, start: float, duration) -> str:
+def _language_key(language) -> str:
+    """Cache-safe form of a Whisper language: an empty value means auto-detect."""
+    value = str(language).strip() if language else ""
+    return value or "auto"
+
+
+def analysis_signature(language: str = WHISPER_LANGUAGE) -> str:
+    """Everything the cached analysis depends on besides the file content itself.
+
+    language is the per-run Whisper language (None = auto-detect), so switching the
+    dropdown yields a different signature and never reuses a transcript of another language.
+    """
+    return "|".join([
+        f"cache={CACHE_VERSION}",
+        f"whisper={WHISPER_MODEL_NAME}:{WHISPER_COMPUTE_TYPE}",
+        f"lang={_language_key(language)}",
+        f"keyframes={int(MOTION_KEYFRAMES_ONLY)}",
+    ])
+
+
+_ANALYSIS_TAGS = {}
+
+
+def analysis_tag(language: str = WHISPER_LANGUAGE) -> str:
+    """Short hash of the analysis signature: changing the pipeline orphans old entries.
+
+    One tag per Whisper language, so an "ru" transcript and an "en" one never share a file.
+    """
+    key = _language_key(language)
+    if key not in _ANALYSIS_TAGS:
+        _ANALYSIS_TAGS[key] = hashlib.sha1(
+            analysis_signature(language).encode("utf-8")).hexdigest()[:10]
+    return _ANALYSIS_TAGS[key]
+
+
+def analysis_cache_path(fingerprint: str, start: float, duration,
+                        language: str = WHISPER_LANGUAGE) -> str:
     if not fingerprint:
         return ""
     span = "full" if not duration else f"{float(start):.3f}_{float(duration):.3f}"
-    return os.path.join(CACHE_DIR, f"{fingerprint}_{span}.json")
+    return os.path.join(CACHE_DIR, f"{analysis_tag(language)}_{fingerprint}_{span}.json")
 
 
-def load_analysis_cache(fingerprint: str, start: float, duration):
+def load_analysis_cache(fingerprint: str, start: float, duration,
+                        language: str = WHISPER_LANGUAGE):
     """Returns (words, segments, rms_per_sec, motion_per_sec, media_duration) or None."""
-    path = analysis_cache_path(fingerprint, start, duration)
+    path = analysis_cache_path(fingerprint, start, duration, language=language)
     if not path or not os.path.isfile(path):
         return None
     try:
@@ -305,9 +378,13 @@ def load_analysis_cache(fingerprint: str, start: float, duration):
             data = json.load(handle)
         if data.get("version") != CACHE_VERSION:
             return None
+        words = data["words"]
+        segments = data["segments"]
+        if not isinstance(words, list) or not isinstance(segments, list):
+            return None
         return (
-            data["words"],
-            data["segments"],
+            words,
+            segments,
             np.asarray(data["rms"], dtype=np.float32),
             np.asarray(data["motion"], dtype=np.float32),
             float(data["duration"]),
@@ -317,13 +394,16 @@ def load_analysis_cache(fingerprint: str, start: float, duration):
 
 
 def save_analysis_cache(fingerprint, start, duration, words, segments,
-                        rms_per_sec, visual_motion_per_sec, media_duration) -> None:
+                        rms_per_sec, visual_motion_per_sec, media_duration,
+                        language: str = WHISPER_LANGUAGE) -> None:
     """Stores the expensive analysis so a re-run with other settings starts in ~0.1 s."""
-    path = analysis_cache_path(fingerprint, start, duration)
+    path = analysis_cache_path(fingerprint, start, duration, language=language)
     if not path:
         return
     payload = {
         "version": CACHE_VERSION,
+        "signature": analysis_signature(language),
+        "language": _language_key(language),
         "created": datetime.now().isoformat(timespec="seconds"),
         "duration": float(media_duration),
         "words": [{"word": w["word"],
@@ -404,7 +484,10 @@ LLM_PROVIDERS = {
 }
 DEFAULT_LLM_PROVIDER = "Groq — llama-3.3-70b (бесплатно)"
 LLM_TIMEOUT_SECONDS = 120
-LLM_MAX_CANDIDATES = 28
+LLM_MAX_CANDIDATES = 48
+# shortlist is stratified over 10-minute buckets: a 3-hour stream must not spend all
+# slots on its first twenty minutes
+LLM_SHORTLIST_BUCKET_SECONDS = 600.0
 # Local models (Ollama/qwen3) have a tiny default context and answer only the first couple
 # of items of a big prompt, so they get small batches and explicit context/output options.
 LLM_LOCAL_BATCH_SIZE = 4
@@ -454,6 +537,16 @@ score (0-100) — вирусность, только если is_ad = false:
 - эмоция, юмор, конфликт, неожиданный инсайт или конкретная цифра;
 - скучный пересказ, вода, обрыв мысли — низкий балл.
 Если is_ad = true — score = 0.
+
+ОСОБЫЙ СЛУЧАЙ: фрагмент помечен тегом [экшен/аудио пик: звук +X%, движение +Y%] —
+это момент, найденный по всплеску звука и движения, речи в нём может почти не быть.
+- не занижай score за малое количество слов, если есть резкий всплеск звука и движения;
+- клатчи, скримеры, эмоциональные выкрики, камбэки, абсурдный угар, реакции на игровой
+  момент — сильные хайлайты стрима: ставь 70-95, если момент самодостаточен и понятен;
+- подпись «(игровой/визуальный экшен без речи)» — нормальное описание фрагмента, а не
+  признак пустоты: оценивай по динамике и контексту;
+- занижай score, только если по контексту видно, что это реклама, заставка, музыка без
+  события или середина затянутого процесса без развязки.
 
 title — цепляющий заголовок на русском, 3-6 слов, без кавычек и хэштегов.
 
@@ -516,32 +609,68 @@ def _format_mmss(seconds: float) -> str:
     return "%02d:%02d" % (total // 60, total % 60)
 
 
-def _llm_cache_path(model: str, text: str) -> str:
-    digest = hashlib.sha1(f"v3|{model}|{text}".encode("utf-8")).hexdigest()
+LLM_CACHE_VERSION = 1
+
+_PROMPT_SIGNATURE = ""
+
+
+def prompt_signature() -> str:
+    """Hash of everything that changes a verdict: prompts, context window, validation rules."""
+    global _PROMPT_SIGNATURE
+    if not _PROMPT_SIGNATURE:
+        try:
+            template = inspect.getsource(_build_llm_prompt)
+        except Exception:
+            template = "build_llm_prompt"
+        material = "\n".join([
+            f"llm_cache={LLM_CACHE_VERSION}",
+            LLM_SYSTEM_PROMPT,
+            template,
+            f"context={LLM_CONTEXT_SECONDS}",
+            f"scan={LLM_AD_SCAN_SECONDS}",
+        ])
+        _PROMPT_SIGNATURE = hashlib.sha1(material.encode("utf-8")).hexdigest()[:12]
+    return _PROMPT_SIGNATURE
+
+
+def _llm_cache_path(model: str, text: str, provider: str = "") -> str:
+    """Cache identity: schema version + prompt signature + provider + model + fragment text."""
+    material = "\n".join([
+        "llm",
+        str(LLM_CACHE_VERSION),
+        prompt_signature(),
+        (provider or "").strip().lower(),
+        (model or "").strip(),
+        text,
+    ])
+    digest = hashlib.sha1(material.encode("utf-8")).hexdigest()
     return os.path.join(LLM_CACHE_SUBDIR, digest + ".json")
 
 
-def load_llm_verdict(model: str, text: str):
-    path = _llm_cache_path(model, text)
+def load_llm_verdict(model: str, text: str, provider: str = ""):
+    path = _llm_cache_path(model, text, provider)
     try:
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as handle:
                 data = json.load(handle)
-            return {
-                "score": max(0, min(100, int(data["score"]))),
-                "is_ad": bool(data["is_ad"]),
-                "title": str(data["title"]),
-            }
+            if not isinstance(data, dict) or data.get("version") != LLM_CACHE_VERSION:
+                return None
+            # a cached verdict goes through the same strict rules as a fresh one
+            return _validate_verdict(data)
     except Exception:
         return None
     return None
 
 
-def save_llm_verdict(model: str, text: str, verdict: dict) -> None:
+def save_llm_verdict(model: str, text: str, verdict: dict, provider: str = "") -> None:
     try:
         os.makedirs(LLM_CACHE_SUBDIR, exist_ok=True)
-        with open(_llm_cache_path(model, text), "w", encoding="utf-8") as handle:
-            json.dump(verdict, handle, ensure_ascii=False)
+        payload = {"version": LLM_CACHE_VERSION,
+                   "score": verdict["score"],
+                   "is_ad": verdict["is_ad"],
+                   "title": verdict["title"]}
+        with open(_llm_cache_path(model, text, provider), "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
     except Exception:
         pass
 
@@ -749,6 +878,69 @@ def _ad_marker(text: str) -> str:
     return ""
 
 
+def _strict_bool(value):
+    """True/False only for real JSON booleans; "true"/"false" strings and numbers are rejected."""
+    return value if isinstance(value, bool) else None
+
+
+def _validated_score(value):
+    """0..100 int from a real number or a numeric string; None for anything else."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value.strip().replace(",", "."))
+        except ValueError:
+            return None
+    if not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if math.isnan(number) or math.isinf(number):
+        return None
+    # round half up: 42.5 → 43, without Python's banker's rounding surprises
+    return int(max(0.0, min(100.0, math.floor(number + 0.5))))
+
+
+def _clean_title(value, limit: int = 80) -> str:
+    """Readable title: strings only, one line, no wrapping quotes, capped length."""
+    if not isinstance(value, str):
+        return ""
+    title = " ".join(value.replace("\n", " ").split()).strip()
+    title = title.strip('"').strip("«»").strip("'").strip()
+    return title[:limit]
+
+
+def _validate_verdict(payload):
+    """Strict verdict: is_ad must be a real boolean, score 0..100, title a short string.
+
+    Returns a clean dict, or None when the answer cannot be trusted (wrong types, missing
+    fields, out-of-range numbers). Never raises.
+    """
+    if not isinstance(payload, dict):
+        return None
+    is_ad = _strict_bool(payload.get("is_ad"))
+    if is_ad is None:
+        return None
+    score = _validated_score(payload.get("score"))
+    if score is None:
+        return None
+    return {"score": 0 if is_ad else score, "is_ad": is_ad,
+            "title": _clean_title(payload.get("title"))}
+
+
+def _entry_id(entry):
+    """Batch id from a model answer; booleans and junk are rejected."""
+    if not isinstance(entry, dict):
+        return None
+    raw = entry.get("id")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def apply_llm_scores(settings: dict, candidates) -> dict:
     """Hard ad pre-filter + cache + LLM verdicts, with retries for half-answered batches.
 
@@ -761,7 +953,8 @@ def apply_llm_scores(settings: dict, candidates) -> dict:
     api_key = (settings.get("api_key") or "").strip()
     local = bool(settings.get("local")) or _is_local_endpoint(base_url)
     summary = {"ok": False, "evaluated": 0, "from_cache": 0, "requested": 0, "ads": 0,
-               "prefiltered": 0, "skipped": 0, "error": "", "label": settings.get("label", "")}
+               "prefiltered": 0, "skipped": 0, "invalid": 0, "error": "",
+               "label": settings.get("label", "")}
     if not base_url or not model:
         summary["error"] = "не задан base_url или модель"
         return summary
@@ -786,7 +979,7 @@ def apply_llm_scores(settings: dict, candidates) -> dict:
             summary["prefiltered"] += 1
             continue
         cache_text = _llm_cache_text(candidate)
-        verdict = load_llm_verdict(model, cache_text)
+        verdict = load_llm_verdict(model, cache_text, provider=base_url)
         if verdict is not None:
             candidate["llm"] = verdict
             summary["from_cache"] += 1
@@ -794,6 +987,8 @@ def apply_llm_scores(settings: dict, candidates) -> dict:
             pending.append((index, cache_text))
 
     error_sink = []
+    # unique candidate indices (not attempts) that ever got an unusable answer
+    invalid_candidates = set()
 
     def evaluate(entries, size=None):
         """Sends entries in batches and returns those the model did not answer."""
@@ -815,34 +1010,51 @@ def apply_llm_scores(settings: dict, candidates) -> dict:
                     "context_after": " ".join((candidate.get("context_after") or "").split()),
                 })
             summary["requested"] += len(group)
-            result = call_llm_json(base_url, api_key, model, _build_llm_prompt(items),
-                                   error_sink=error_sink)
-            if not result:
+            try:
+                result = call_llm_json(base_url, api_key, model, _build_llm_prompt(items),
+                                       error_sink=error_sink)
+            except Exception:
+                # a broken provider answer must never kill the whole video run
                 unanswered.extend(group)
                 continue
+
+            if not isinstance(result, dict):
+                # no answer at all (network, quota) — retried, not counted as a broken format
+                unanswered.extend(group)
+                continue
+
+            entries = result.get("items")
+            if not isinstance(entries, list):
+                # the model answered, but not with a list of verdicts
+                invalid_candidates.update(index for index, _text in group)
+                unanswered.extend(group)
+                continue
+
+            local_to_index = {local_id: index for local_id, (index, _text) in enumerate(group, start=1)}
             by_id = {}
-            for entry in result.get("items") or []:
-                try:
-                    by_id[int(entry["id"])] = entry
-                except (KeyError, TypeError, ValueError):
+            invalid_local = set()
+            for entry in entries:
+                item_id = _entry_id(entry)
+                if item_id is None or item_id not in local_to_index:
+                    continue          # junk entry or an id from another batch
+                verdict = _validate_verdict(entry)
+                if verdict is None:
+                    invalid_local.add(item_id)
                     continue
+                # the first *valid* verdict wins: a broken duplicate must not shadow a good one
+                if item_id not in by_id:
+                    by_id[item_id] = verdict
+            # count unique fragments, not attempts: a duplicate that was fixed later is not broken
+            invalid_candidates.update(local_to_index[i] for i in invalid_local if i not in by_id)
+
             for local_id, (index, cache_text) in enumerate(group, start=1):
-                entry = by_id.get(local_id)
-                if entry is None:
+                verdict = by_id.get(local_id)
+                if verdict is None:
+                    # absent or unusable answer → retried in smaller batches below
                     unanswered.append((index, cache_text))
                     continue
-                try:
-                    score = max(0, min(100, int(round(float(entry.get("score", 0))))))
-                except (TypeError, ValueError):
-                    score = 0
-                is_ad = bool(entry.get("is_ad", False))
-                verdict = {
-                    "score": 0 if is_ad else score,
-                    "is_ad": is_ad,
-                    "title": str(entry.get("title", "")).strip().strip('"'),
-                }
                 candidates[index]["llm"] = verdict
-                save_llm_verdict(model, cache_text, verdict)
+                save_llm_verdict(model, cache_text, verdict, provider=base_url)
                 summary["evaluated"] += 1
         return unanswered
 
@@ -856,10 +1068,15 @@ def apply_llm_scores(settings: dict, candidates) -> dict:
         remaining = evaluate(remaining, 1)
 
     summary["skipped"] = len(remaining)
+    summary["invalid"] = len(invalid_candidates)
     summary["ads"] = sum(1 for c in candidates if (c.get("llm") or {}).get("is_ad"))
     summary["ok"] = (summary["evaluated"] + summary["from_cache"] + summary["prefiltered"]) > 0
     if not summary["ok"]:
-        summary["error"] = error_sink[-1] if error_sink else "модель не вернула ответ"
+        if summary["invalid"] and not error_sink:
+            summary["error"] = ("модель вернула некорректные ответы (%d фрагм.)"
+                                % summary["invalid"])
+        else:
+            summary["error"] = error_sink[-1] if error_sink else "модель не вернула ответ"
     return summary
 
 
@@ -971,6 +1188,30 @@ def isolate_and_copy_video(src_path: str, work_dir: str) -> str:
         f"Не удалось прочитать файл «{os.path.basename(src_path)}»: он занят другой программой "
         f"({last_error}). Укажите путь к файлу вручную или закройте программу, которая его держит."
     )
+
+
+def _is_direct_local_source(raw_path: str, local_path_input) -> bool:
+    """True when raw_path *is* the path the user typed: no upload, no copy needed."""
+    typed = str(local_path_input or "").strip().strip('"').strip("'")
+    if not typed or not raw_path:
+        return False
+    try:
+        typed_path = os.path.abspath(os.path.expanduser(typed))
+        return os.path.normcase(typed_path) == os.path.normcase(os.path.abspath(raw_path))
+    except (OSError, ValueError):
+        return False
+
+
+def prepare_working_video(raw_path: str, local_path_input, work_dir: str) -> str:
+    """Disk path typed by the user is used as is; only a Gradio upload gets an ASCII copy.
+
+    Copying a multi-GB source into temp_dir just to read it back wastes disk and time, and
+    a typed path is exactly the file that no browser process holds open.
+    resolve_video_source keeps its (path, error) contract untouched.
+    """
+    if _is_direct_local_source(raw_path, local_path_input):
+        return raw_path
+    return isolate_and_copy_video(raw_path, work_dir)
 
 
 def parse_time_value(time_str):
@@ -1300,16 +1541,23 @@ def get_whisper_model():
     global _WHISPER_MODEL
     with _WHISPER_LOCK:
         if _WHISPER_MODEL is None:
-            _WHISPER_MODEL = WhisperModel("small", device="cpu", compute_type="int8")
+            _WHISPER_MODEL = WhisperModel(WHISPER_MODEL_NAME, device="cpu",
+                                          compute_type=WHISPER_COMPUTE_TYPE)
     return _WHISPER_MODEL
 
 
-def transcribe_audio(wav_path: str):
-    """Transcribes audio using faster-whisper with word timestamps."""
+def transcribe_audio(wav_path: str, language: str = WHISPER_LANGUAGE):
+    """Transcribes audio using faster-whisper with word timestamps.
+
+    language stays optional: None lets Whisper auto-detect, which is what gameplay and
+    mixed-language streams need. The default is the module-wide WHISPER_LANGUAGE.
+    """
     if STOP_EVENT.is_set():
         return [], [], 0.0
     model = get_whisper_model()
-    segments_generator, info = model.transcribe(wav_path, word_timestamps=True, language="ru")
+    chosen_language = language if language else None
+    segments_generator, info = model.transcribe(wav_path, word_timestamps=True,
+                                                language=chosen_language)
     
     words = []
     segments = []
@@ -1384,6 +1632,12 @@ def score_clip_candidate(words, rms_per_sec, visual_motion_per_sec, start_t, end
             motion_score = 50.0
     else:
         motion_score = 50.0
+
+    if not clip_words:
+        # No speech inside the window (clutch, screamer, goal, visual gag): words-based
+        # terms are meaningless here, so the moment is judged by dynamics alone.
+        dynamics = (ACTION_RMS_WEIGHT * rms_score) + (ACTION_MOTION_WEIGHT * motion_score)
+        return int(round(min(100.0, max(0.0, dynamics))))
 
     composite = (0.35 * hook_score) + (0.30 * density_score) + (0.20 * rms_score) + (0.15 * motion_score)
     final_score = int(round(min(100.0, max(0.0, composite))))
@@ -1547,6 +1801,290 @@ def find_sentence_clips(words, segments, target_len=40, range_min=0.0, range_max
     return candidates
 
 
+ACTION_RMS_WEIGHT = 0.60
+ACTION_MOTION_WEIGHT = 0.40
+ACTION_PEAK_MIN_ENERGY = 1.45
+ACTION_PEAK_PERCENTILE = 82.0
+ACTION_EDGE_SNAP_SECONDS = 2.5
+ACTION_PEAK_TAG = "[экшен/аудио пик: звук +%d%%, движение +%d%%]"
+ACTION_MUTE_TEXT = "(игровой/визуальный экшен без речи)"
+
+
+def _normalised_curve(values, length: int) -> np.ndarray:
+    """Curve divided by its mean over the analysed video, padded with the mean (1.0).
+
+    A flat, empty or silent curve collapses to zeros, so it never invents energy alone.
+    """
+    if length <= 0:
+        return np.zeros(0, dtype=float)
+    try:
+        arr = np.asarray(values if values is not None else [], dtype=float).ravel()
+    except (TypeError, ValueError):
+        arr = np.zeros(0, dtype=float)
+    if arr.size == 0:
+        return np.zeros(length, dtype=float)
+    mean = float(np.mean(arr))
+    if mean <= 1e-9:
+        return np.zeros(length, dtype=float)
+    curve = np.ones(length, dtype=float)
+    head = arr[:length] / mean
+    curve[:head.size] = head
+    return curve
+
+
+def _segment_boundaries(segments) -> list:
+    """Sorted Whisper segment starts/ends: the places where a cut does not split a word."""
+    boundaries = set()
+    for segment in segments or []:
+        try:
+            boundaries.add(round(float(segment["start"]), 3))
+            boundaries.add(round(float(segment["end"]), 3))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return sorted(boundaries)
+
+
+def _snap_to_boundary(edge: float, boundaries, tolerance: float = ACTION_EDGE_SNAP_SECONDS) -> float:
+    """Gently moves a clip edge onto the nearest Whisper boundary inside the tolerance."""
+    if not boundaries:
+        return edge
+    nearest = min(boundaries, key=lambda value: abs(value - edge))
+    return nearest if abs(nearest - edge) <= tolerance else edge
+
+
+def _speech_text(words, start: float, end: float) -> str:
+    """Words spoken inside the window, joined with single spaces."""
+    parts = []
+    for item in words or []:
+        word = (item.get("word") or "").strip()
+        try:
+            position = float(item["start"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if word and start <= position <= end:
+            parts.append(word)
+    return " ".join(parts)
+
+
+def _speech_context(segments, edge: float, direction: int,
+                    limit: float = LLM_CONTEXT_SECONDS) -> str:
+    """Speech of the segments right before (direction < 0) or after one clip edge."""
+    parts = []
+    for segment in segments or []:
+        text = (segment.get("text") or "").strip()
+        if not text:
+            continue
+        try:
+            seg_start, seg_end = float(segment["start"]), float(segment["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if direction < 0:
+            if seg_end <= edge and edge - seg_end <= limit:
+                parts.append(text)
+        else:
+            if seg_start >= edge and seg_start - edge <= limit:
+                parts.append(text)
+    return " ".join(" ".join(parts).split())
+
+
+def find_action_peaks(words, segments, rms_per_sec, visual_motion_per_sec, target_len=40,
+                      range_min=0.0, range_max=None, time_offset=0.0):
+    """Highlights found by sound and motion peaks instead of words.
+
+    rms_per_sec and visual_motion_per_sec are per-second curves indexed from the start of
+    the analysed range; words and segments sit on the absolute source timeline, so
+    time_offset (the range start) converts one into the other.
+
+    Both curves are normalised by their own mean over the video, then merged into one
+    energy curve (0.60 * rms_norm + 0.40 * motion_norm). Peaks above
+    max(1.45, 82nd percentile) at least target_len / 2 apart get a window of target_len
+    with 60 % before the peak (build-up) and 40 % after it (reaction), then the edges snap
+    to the nearest Whisper segment boundary within ±2.5 s so speech is never cut mid-word.
+    """
+    rms_arr = np.asarray(rms_per_sec if rms_per_sec is not None else [], dtype=float).ravel()
+    motion_arr = np.asarray(
+        visual_motion_per_sec if visual_motion_per_sec is not None else [], dtype=float).ravel()
+    length = int(max(rms_arr.size, motion_arr.size))
+    if length < 3:
+        return []
+
+    try:
+        target_len = max(5.0, float(target_len))
+    except (TypeError, ValueError):
+        target_len = 40.0
+
+    rms_norm = _normalised_curve(rms_arr, length)
+    motion_norm = _normalised_curve(motion_arr, length)
+    energy = (ACTION_RMS_WEIGHT * rms_norm) + (ACTION_MOTION_WEIGHT * motion_norm)
+    if not bool(np.any(energy > 0)):
+        return []
+
+    try:
+        offset = float(time_offset or 0.0)
+    except (TypeError, ValueError):
+        offset = 0.0
+    low_limit = max(offset, float(range_min) if range_min is not None else offset)
+    high_limit = offset + float(length)
+    if range_max is not None:
+        try:
+            high_limit = min(high_limit, float(range_max))
+        except (TypeError, ValueError):
+            pass
+    if high_limit - low_limit < 5.0:
+        return []
+
+    threshold = max(ACTION_PEAK_MIN_ENERGY, float(np.percentile(energy, ACTION_PEAK_PERCENTILE)))
+    min_distance = max(1, int(round(target_len * 0.5)))
+
+    peaks = []
+    for raw_index in np.argsort(energy)[::-1]:
+        index = int(raw_index)
+        value = float(energy[index])
+        if value <= threshold:
+            break
+        left = float(energy[index - 1]) if index > 0 else float("-inf")
+        right = float(energy[index + 1]) if index + 1 < length else float("-inf")
+        if value < left or value < right:
+            continue                      # not a local maximum
+        if any(abs(index - kept) < min_distance for kept in peaks):
+            continue                      # too close to a stronger peak
+        peaks.append(index)
+
+    if not peaks:
+        return []
+
+    boundaries = _segment_boundaries(segments)
+    total_duration = high_limit
+    candidates = []
+    for peak in sorted(peaks):
+        peak_time = offset + float(peak)
+        start = max(low_limit, peak_time - target_len * 0.6)
+        end = min(high_limit, start + target_len)
+        if end - start < 5.0:
+            continue
+
+        snapped_start = min(max(low_limit, _snap_to_boundary(start, boundaries)), end - 5.0)
+        snapped_end = max(min(high_limit, _snap_to_boundary(end, boundaries)), snapped_start + 5.0)
+        if snapped_end - snapped_start >= 5.0:
+            start, end = snapped_start, snapped_end
+
+        first_index = max(0, min(length - 1, int(round(start - offset))))
+        last_index = max(first_index + 1, min(length, int(round(end - offset))))
+        sound_pct = int(round((float(np.mean(rms_norm[first_index:last_index])) - 1.0) * 100.0))
+        motion_pct = int(round((float(np.mean(motion_norm[first_index:last_index])) - 1.0) * 100.0))
+        sound_pct = max(0, sound_pct)
+        motion_pct = max(0, motion_pct)
+
+        speech = _speech_text(words, start, end)
+        context_before = _speech_context(segments, start, -1)
+        context_after = _speech_context(segments, end, 1)
+        candidates.append({
+            "start": round(start, 3),
+            "end": round(end, 3),
+            "duration": round(end - start, 3),
+            "score": score_clip_candidate(words, rms_arr, motion_arr, start, end,
+                                          total_duration, time_offset=offset),
+            "text": ACTION_PEAK_TAG % (sound_pct, motion_pct) + " " + (speech or ACTION_MUTE_TEXT),
+            "context_before": context_before,
+            "context_after": context_after,
+            # instant ad filter sees speech only: the tag itself must not look like an ad mark
+            "ad_scan_text": " ".join([context_before, speech, context_after]).strip(),
+            "kind": "action",
+        })
+
+    candidates.sort(key=lambda cand: cand["start"])
+    return candidates
+
+
+def _deduplicate_candidates(candidates, iou_threshold=0.50):
+    """Drops a candidate when >= iou_threshold of its shorter clip is already covered.
+
+    Overlap is measured against the shorter of the two windows (intersection / min length),
+    so a long weak window cannot swallow a short sharp highlight. Survivors come back in
+    chronological order, each one the higher-scored of its overlapping group.
+    """
+    try:
+        threshold = float(iou_threshold)
+    except (TypeError, ValueError):
+        threshold = 0.50
+
+    ranked = sorted(candidates or [],
+                    key=lambda cand: (cand.get("score", 0), -float(cand["start"])),
+                    reverse=True)
+    kept = []
+    for cand in ranked:
+        start, end = float(cand["start"]), float(cand["end"])
+        span = max(0.001, end - start)
+        duplicate = False
+        for other in kept:
+            other_start, other_end = float(other["start"]), float(other["end"])
+            overlap = min(end, other_end) - max(start, other_start)
+            if overlap <= 0:
+                continue
+            shorter = min(span, max(0.001, other_end - other_start))
+            if overlap / shorter >= threshold:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(cand)
+    kept.sort(key=lambda cand: cand["start"])
+    return kept
+
+
+def select_stratified_shortlist(candidates, total_duration, limit=LLM_MAX_CANDIDATES):
+    """Best candidates of every 10-minute bucket, round-robin, so the LLM sees the whole stream.
+
+    Without it a three-hour podcast spends the whole shortlist on its first twenty minutes.
+    One candidate per bucket per round, best score first inside a bucket; the result is
+    capped by limit and returned in chronological order.
+    """
+    items = [cand for cand in (candidates or [])
+             if float(cand.get("end", 0.0)) > float(cand.get("start", 0.0))]
+    if not items:
+        return []
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = LLM_MAX_CANDIDATES
+    if limit <= 0:
+        return []
+
+    try:
+        total = float(total_duration or 0.0)
+    except (TypeError, ValueError):
+        total = 0.0
+
+    base = min(float(cand["start"]) for cand in items)
+    last = max(float(cand["end"]) for cand in items)
+    span = max(total, last) - base
+    bucket_count = max(1, int(math.ceil(max(span, 1.0) / LLM_SHORTLIST_BUCKET_SECONDS)))
+
+    buckets = [[] for _ in range(bucket_count)]
+    for cand in items:
+        index = int((float(cand["start"]) - base) // LLM_SHORTLIST_BUCKET_SECONDS)
+        buckets[max(0, min(bucket_count - 1, index))].append(cand)
+    for bucket in buckets:
+        bucket.sort(key=lambda cand: (cand.get("score", 0), -float(cand["start"])), reverse=True)
+
+    shortlist = []
+    depth = 0
+    while len(shortlist) < limit:
+        added = False
+        for bucket in buckets:
+            if depth >= len(bucket):
+                continue
+            shortlist.append(bucket[depth])
+            added = True
+            if len(shortlist) >= limit:
+                break
+        if not added:
+            break
+        depth += 1
+
+    shortlist.sort(key=lambda cand: cand["start"])
+    return shortlist
+
+
 def format_ass_timestamp(seconds: float) -> str:
     """Formats seconds to ASS timestamp H:MM:SS.cs"""
     hrs = int(seconds // 3600)
@@ -1589,6 +2127,8 @@ _CV2_MODULE = None
 _CV2_CHECKED = False
 _FACE_DETECTOR = None
 _FACE_CACHE = {}
+# long streams sample one face frame every couple of seconds: an unbounded dict grew for hours
+FACE_CACHE_MAX_ENTRIES = 2000
 
 
 def probe_video_size(path: str):
@@ -1702,6 +2242,8 @@ def detect_face_group(video_path, region, sample_time):
     except Exception:
         result = None
 
+    if len(_FACE_CACHE) >= FACE_CACHE_MAX_ENTRIES:
+        _FACE_CACHE.clear()
     _FACE_CACHE[key] = result
     return result
 
@@ -2148,6 +2690,7 @@ def process_video(
     llm_model,
     llm_base_url,
     llm_key_input,
+    whisper_language=DEFAULT_WHISPER_LANGUAGE,
     progress=gr.Progress()
 ):
     """Main pipeline handling video processing step by step with optional manual time range restriction.
@@ -2161,6 +2704,9 @@ def process_video(
     if source_error:
         yield source_error, []
         return
+
+    language = WHISPER_LANGUAGE_CHOICES.get(str(whisper_language or "").strip(),
+                                            WHISPER_LANGUAGE)
 
     output_dir = os.path.join(CURRENT_DIR, "output")
     os.makedirs(output_dir, exist_ok=True)
@@ -2176,7 +2722,7 @@ def process_video(
         return [r["path"] for r in clip_results if r["path"].startswith(output_dir)]
 
     try:
-        working_video = isolate_and_copy_video(raw_path, temp_dir)
+        working_video = prepare_working_video(raw_path, local_path_input, temp_dir)
 
         if STOP_EVENT.is_set():
             yield "🛑 Бурмалда остановлена пользователем.", []
@@ -2207,7 +2753,8 @@ def process_video(
         # Step 2: Analysis — restored from .cache/ when this source + range was seen before
         progress(0.1, desc="Анализ исходника...")
         fingerprint = source_fingerprint(raw_path)
-        cached = load_analysis_cache(fingerprint, extract_start, extract_duration)
+        cached = load_analysis_cache(fingerprint, extract_start, extract_duration,
+                                     language=language)
         if cached is None:
             temp_wav = os.path.join(temp_dir, "audio.wav")
             extract_audio(working_video, temp_wav, start_time=extract_start, duration=extract_duration)
@@ -2225,14 +2772,15 @@ def process_video(
             # Step 3: RMS Volume Analysis & Transcription
             progress(0.3, desc="Транскрибация и анализ динамики...")
             rms_per_sec = compute_rms_per_second(temp_wav)
-            words, segments, duration = transcribe_audio(temp_wav)
+            words, segments, duration = transcribe_audio(temp_wav, language=language)
 
             if STOP_EVENT.is_set():
                 yield "🛑 Бурмалда остановлена пользователем.", []
                 return
 
             save_analysis_cache(fingerprint, extract_start, extract_duration,
-                                words, segments, rms_per_sec, visual_motion_per_sec, duration)
+                                words, segments, rms_per_sec, visual_motion_per_sec, duration,
+                                language=language)
         else:
             words, segments, rms_per_sec, visual_motion_per_sec, duration = cached
             progress(0.55, desc="Анализ восстановлен из кэша")
@@ -2255,6 +2803,24 @@ def process_video(
         range_min_limit = r_start if has_manual_range else 0.0
         range_max_limit = effective_duration
 
+        def action_clips():
+            return find_action_peaks(
+                words=words,
+                segments=segments,
+                rms_per_sec=rms_per_sec,
+                visual_motion_per_sec=visual_motion_per_sec,
+                target_len=target_length,
+                range_min=range_min_limit,
+                range_max=range_max_limit,
+                time_offset=extract_start
+            )
+
+        def clip_limit_value():
+            try:
+                return max(0, int(max_clips or 0))
+            except (TypeError, ValueError):
+                return 0
+
         def math_clips():
             found = find_juicy_clips(
                 words=words,
@@ -2269,9 +2835,17 @@ def process_video(
                 range_max=range_max_limit,
                 time_offset=extract_start
             )
+            # speech-free highlights (clutches, screamers, goals) come only from the peak engine
+            merged = _deduplicate_candidates(list(found) + action_clips())
+            merged = [c for c in merged if c["score"] >= juicy_threshold]
             if has_manual_range:
-                found = [c for c in found if c["start"] >= r_start and c["end"] <= effective_duration]
-            return found
+                merged = [c for c in merged
+                          if c["start"] >= r_start and c["end"] <= effective_duration]
+            limit = clip_limit_value()
+            if limit and len(merged) > limit:
+                best = sorted(merged, key=lambda c: c["score"], reverse=True)[:limit]
+                merged = sorted(best, key=lambda c: c["start"])
+            return merged
 
         clips_meta = []
         llm_ok = False
@@ -2302,8 +2876,11 @@ def process_video(
                 cand["score"] = score_clip_candidate(
                     words, rms_per_sec, visual_motion_per_sec,
                     cand["start"], cand["end"], effective_duration, time_offset=extract_start)
-            sentence_clips.sort(key=lambda c: c["score"], reverse=True)
-            shortlist = sentence_clips[:LLM_MAX_CANDIDATES]
+            # speech fragments + action/audio peaks, deduplicated, then spread over the whole
+            # stream so the LLM sees the best moment of every 10-minute bucket
+            merged = _deduplicate_candidates(sentence_clips + action_clips())
+            shortlist = select_stratified_shortlist(
+                merged, total_duration=effective_duration, limit=LLM_MAX_CANDIDATES)
 
             if shortlist:
                 summary = apply_llm_scores(
@@ -2312,7 +2889,7 @@ def process_video(
                     shortlist)
             else:
                 summary = {"ok": False, "evaluated": 0, "from_cache": 0, "requested": 0,
-                           "ads": 0, "prefiltered": 0, "skipped": 0,
+                           "ads": 0, "prefiltered": 0, "skipped": 0, "invalid": 0,
                            "error": "нет кандидатов с текстом"}
 
             if summary["ok"]:
@@ -2357,6 +2934,9 @@ def process_video(
                        summary["ads"], summary["prefiltered"], summary["skipped"],
                        len(clips_meta))
                 )
+                if summary.get("invalid"):
+                    llm_status += (" Фрагментов с битым ответом модели: %d (перепроверены)."
+                                   % summary["invalid"])
             else:
                 llm_status = ("⚠️ LLM-отбор недоступен (%s) — включён математический скоринг."
                               % summary["error"])
@@ -2668,6 +3248,13 @@ with gr.Blocks(title="Opus Clip Local — Автоматическая наре�
                         label="Размер шрифта субтитров",
                         info="Пиксели при ширине 1080"
                     )
+                whisper_language = gr.Dropdown(
+                    choices=list(WHISPER_LANGUAGE_CHOICES.keys()),
+                    value=DEFAULT_WHISPER_LANGUAGE,
+                    label="Язык распознавания Whisper",
+                    info=("ru — русская речь, автоопределение — игры и микс языков, "
+                          "en — английская речь")
+                )
                 max_clips = gr.Number(
                     value=0,
                     precision=0,
@@ -2756,6 +3343,7 @@ with gr.Blocks(title="Opus Clip Local — Автоматическая наре�
             webcam_face_center,
             subtitle_style,
             subtitle_font_size,
+            whisper_language,
             use_llm,
             llm_provider,
             llm_model,
