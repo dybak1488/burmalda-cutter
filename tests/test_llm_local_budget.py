@@ -230,8 +230,8 @@ class ProcessVideoLimitTests(unittest.TestCase):
             layout_mode="Обычный кроп", webcam_pos="Верхний левый угол",
             webcam_height_pct=30, webcam_zoom=1.35, webcam_offset_x=0, webcam_offset_y=0,
             webcam_face_center=False, subtitle_style=app.DEFAULT_SUBTITLE_STYLE,
-            subtitle_font_size=68, show_hook_title=True, whisper_language="Русский (ru)",
-            jump_cuts=False, use_llm=True, llm_provider=provider, llm_model="qwen3:8b",
+            subtitle_font_size=68, whisper_language="Русский (ru)",
+            use_llm=True, llm_provider=provider, llm_model="qwen3:8b",
             llm_base_url=base_url, llm_key_input="key", progress=lambda *a, **k: None,
         )
 
@@ -366,8 +366,8 @@ class FallbackMessageTests(unittest.TestCase):
             layout_mode="Обычный кроп", webcam_pos="Верхний левый угол",
             webcam_height_pct=30, webcam_zoom=1.35, webcam_offset_x=0, webcam_offset_y=0,
             webcam_face_center=False, subtitle_style=app.DEFAULT_SUBTITLE_STYLE,
-            subtitle_font_size=68, show_hook_title=True, whisper_language="Русский (ru)",
-            jump_cuts=False, use_llm=True, llm_provider="Ollama локальная (без интернета)",
+            subtitle_font_size=68, whisper_language="Русский (ru)",
+            use_llm=True, llm_provider="Ollama локальная (без интернета)",
             llm_model="qwen3:8b", llm_base_url="http://127.0.0.1:11434/v1/chat/completions",
             llm_key_input="", progress=lambda *a, **k: None,
         )

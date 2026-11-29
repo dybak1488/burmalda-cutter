@@ -31,9 +31,7 @@ def arg_values():
         webcam_face_center=False,
         subtitle_style=app.DEFAULT_SUBTITLE_STYLE,
         subtitle_font_size=68,
-        show_hook_title=True,
         whisper_language="Русский (ru)",
-        jump_cuts=False,
         use_llm=False,
     )
 

@@ -4,6 +4,7 @@ import re
 import math
 import time
 import shutil
+import socket
 import tempfile
 import subprocess
 import threading
@@ -162,6 +163,11 @@ FORMAT_RESOLUTIONS = {
     "1:1": (1080, 1080),
     "16:9": (1920, 1080)
 }
+
+# Wide frames already contain the streamer overlay next to the game picture, so the
+# "webcam on top" layout would show the same face twice. These formats always use a
+# plain crop, whatever layout_mode says.
+WIDE_FORMATS = ("1:1", "16:9")
 
 # Global cancellation event for stopping processing
 STOP_EVENT = threading.Event()
@@ -485,6 +491,12 @@ LLM_PROVIDERS = {
         "key_env": "GEMINI_API_KEY",
         "site": "https://ai.google.dev",
     },
+    "OpenRouter — Claude / DeepSeek": {
+        "base_url": "https://openrouter.ai/api/v1/chat/completions",
+        "model": "anthropic/claude-haiku-4-5",
+        "key_env": "OPENROUTER_API_KEY",
+        "site": "https://openrouter.ai",
+    },
     "Ollama локальная (без интернета)": {
         "base_url": "http://localhost:11434/v1/chat/completions",
         "model": "qwen3:4b",
@@ -499,9 +511,6 @@ LLM_TIMEOUT_SECONDS = 90
 # Total time the LLM stage may spend: cloud answers fast, a local model needs minutes
 LLM_CLOUD_BUDGET_SECONDS = 60
 LLM_LOCAL_BUDGET_SECONDS = 300
-# AI pacing: the model may cut up to this much dead air from either edge of a fragment
-MAX_TRIM_SECONDS = 10.0
-MIN_CLIP_SECONDS = 12.0
 LLM_MAX_CANDIDATES = 48
 # shortlist is stratified over 10-minute buckets: a 3-hour stream must not spend all
 # slots on its first twenty minutes
@@ -564,14 +573,6 @@ score (0-100) — вирусность, только если is_ad = false:
 - эмоция, юмор, конфликт, неожиданный инсайт или конкретная цифра;
 - скучный пересказ, вода, обрыв мысли — низкий балл.
 Если is_ad = true — score = 0.
-
-trim_start_offset / trim_end_offset (0.0-8.0 секунд, по умолчанию 0.0) — подрезка краёв:
-- trim_start_offset: сколько «воды» в начале фрагмента отрезать, чтобы клип стартовал
-  сразу с хука (приветствие, «ну что, начнём», затянутая подводка, поиск окна);
-- trim_end_offset: сколько хвоста отрезать в конце, чтобы оборвать клип на пике эмоции
-  или на панчлайне (оффтоп, «ладно, погнали дальше», затухание разговора);
-- режь осторожно: не отрезай сам хук, не рви фразу на полуслове и не снимай больше
-  30-40 % длительности фрагмента. Нет явной воды — оставь 0.0.
 
 ОСОБЫЙ СЛУЧАЙ: фрагмент помечен тегом [экшен/аудио пик: звук +X%, движение +Y%] —
 это момент, найденный по всплеску звука и движения, речи в нём может почти не быть.
@@ -703,10 +704,7 @@ def save_llm_verdict(model: str, text: str, verdict: dict, provider: str = "") -
         payload = {"version": LLM_CACHE_VERSION,
                    "score": verdict["score"],
                    "is_ad": verdict["is_ad"],
-                   "title": verdict["title"],
-                   # pacing offsets are part of the verdict: a cache hit must keep them
-                   "trim_start_offset": _validated_offset(verdict.get("trim_start_offset")),
-                   "trim_end_offset": _validated_offset(verdict.get("trim_end_offset"))}
+                   "title": verdict["title"]}
         with open(_llm_cache_path(model, text, provider), "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False)
     except Exception:
@@ -928,7 +926,7 @@ def _build_llm_prompt(items, local=False) -> str:
         lines.append("[after] " + (after or "—"))
         lines.append("")
     lines.append('Ответь только JSON: {"items":[{"id":1,"score":0,"is_ad":false,'
-                 '"title":"","trim_start_offset":0.0,"trim_end_offset":0.0}]}')
+                 '"title":""}]}')
     return "\n".join(lines)
 
 
@@ -993,23 +991,6 @@ def _validated_score(value):
     return int(max(0.0, min(100.0, math.floor(number + 0.5))))
 
 
-def _validated_offset(value, limit: float = MAX_TRIM_SECONDS) -> float:
-    """Trim offset in seconds: 0.0 for a missing/junk value, clamped to the allowed range."""
-    if isinstance(value, bool) or value is None:
-        return 0.0
-    if isinstance(value, str):
-        try:
-            value = float(value.strip().replace(",", "."))
-        except ValueError:
-            return 0.0
-    if not isinstance(value, (int, float)):
-        return 0.0
-    number = float(value)
-    if math.isnan(number) or math.isinf(number) or number <= 0.0:
-        return 0.0
-    return round(min(float(limit), number), 2)
-
-
 def _clean_title(value, limit: int = 80) -> str:
     """Readable title: strings only, one line, no wrapping quotes, capped length."""
     if not isinstance(value, str):
@@ -1034,9 +1015,7 @@ def _validate_verdict(payload):
     if score is None:
         return None
     return {"score": 0 if is_ad else score, "is_ad": is_ad,
-            "title": _clean_title(payload.get("title")),
-            "trim_start_offset": _validated_offset(payload.get("trim_start_offset")),
-            "trim_end_offset": _validated_offset(payload.get("trim_end_offset"))}
+            "title": _clean_title(payload.get("title"))}
 
 
 def _entry_id(entry):
@@ -1050,41 +1029,6 @@ def _entry_id(entry):
         return int(raw)
     except (TypeError, ValueError):
         return None
-
-
-def apply_verdict_trim(candidate, verdict, min_duration=MIN_CLIP_SECONDS):
-    """Shifts a candidate's edges by the model's trim_start / trim_end offsets.
-
-    Both trims shrink proportionally when the request would leave less than min_duration:
-    a razor-sharp hook is worthless if the clip is only six seconds long.
-    """
-    try:
-        start_trim = float(verdict.get("trim_start_offset") or 0.0)
-        end_trim = float(verdict.get("trim_end_offset") or 0.0)
-    except (AttributeError, TypeError, ValueError):
-        return candidate
-    start_trim = max(0.0, start_trim)
-    end_trim = max(0.0, end_trim)
-    if start_trim <= 0.0 and end_trim <= 0.0:
-        return candidate
-
-    start = float(candidate["start"])
-    end = float(candidate["end"])
-    slack = max(0.0, (end - start) - float(min_duration))
-    requested = start_trim + end_trim
-    if requested > slack:
-        scale = (slack / requested) if requested > 0 else 0.0
-        start_trim *= scale
-        end_trim *= scale
-
-    new_start = start + start_trim
-    new_end = end - end_trim
-    if new_end - new_start < float(min_duration):
-        return candidate
-    candidate["start"] = round(new_start, 3)
-    candidate["end"] = round(new_end, 3)
-    candidate["duration"] = round(new_end - new_start, 3)
-    return candidate
 
 
 def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
@@ -2276,129 +2220,6 @@ def find_action_peaks(words, segments, rms_per_sec, visual_motion_per_sec, targe
     return candidates
 
 
-def _rms_slice(values, start_t, end_t, time_offset=0.0) -> np.ndarray:
-    """RMS samples covering absolute [start_t, end_t), or an empty array."""
-    arr = np.asarray(values if values is not None else [], dtype=float).ravel()
-    if arr.size == 0:
-        return np.zeros(0, dtype=float)
-    offset = float(time_offset or 0.0)
-    first = int(math.floor(start_t - offset))
-    last = int(math.ceil(end_t - offset))
-    first = max(0, min(arr.size, first))
-    last = max(first, min(arr.size, last))
-    return arr[first:last]
-
-
-def _rms_samples_inside(values, start_t, end_t, time_offset=0.0) -> np.ndarray:
-    """RMS samples fully inside absolute (start_t, end_t): the seconds a cut would remove.
-
-    A one-second sample that only touches the edge belongs to the neighbouring word, so it
-    must not be read as a sound event inside the pause.
-    """
-    arr = np.asarray(values if values is not None else [], dtype=float).ravel()
-    if arr.size == 0:
-        return np.zeros(0, dtype=float)
-    offset = float(time_offset or 0.0)
-    first = int(math.ceil(start_t - offset))
-    last = int(math.floor(end_t - offset))
-    first = max(0, min(arr.size, first))
-    last = max(first, min(arr.size, last))
-    return arr[first:last]
-
-
-def _map_time_to_intervals(value: float, spans, total: float) -> float:
-    """Absolute time → position on the compressed (jump-cut) timeline."""
-    for start, end, offset in spans:
-        if value < start:
-            return offset            # inside a cut: snap to the next kept moment
-        if value <= end:
-            return offset + (value - start)
-    return total
-
-
-def build_jump_cut_intervals(words, rms_per_sec, start_t, end_t, min_pause=1.0, pad=0.15,
-                             time_offset=0.0):
-    """Drops long silent gaps inside one clip and returns what is worth keeping.
-
-    A pause longer than min_pause between two words is cut, unless the audio actually spikes
-    inside it (a scream, a shot, a hit): rms above 1.5x the clip average means the "silence"
-    is masking a real sound event. pad keeps that much speech around every cut.
-
-    Returns (intervals, shifted_words):
-      intervals — [(s0, e0), ...] in absolute source time, the only parts to render;
-      shifted_words — clip words remapped onto the shorter, 0-based timeline, ready for
-      create_ass_subtitles(words, 0.0, total_length).
-
-    A clip with nothing worth cutting returns [(start_t, end_t)] and the words as they are.
-    """
-    start_t = float(start_t)
-    end_t = float(end_t)
-    if end_t - start_t <= 0:
-        return [], []
-
-    clip_words = []
-    for word in words or []:
-        try:
-            w_start, w_end = float(word["start"]), float(word["end"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if w_end > start_t and w_start < end_t:
-            clip_words.append({"word": (word.get("word") or "").strip(),
-                               "start": w_start, "end": w_end})
-    clip_words.sort(key=lambda item: item["start"])
-
-    clip_rms = _rms_slice(rms_per_sec, start_t, end_t, time_offset)
-    loud_threshold = float(np.mean(clip_rms)) * 1.5 if clip_rms.size else 0.0
-
-    cuts = []
-    for first, second in zip(clip_words, clip_words[1:]):
-        gap_start = max(start_t, min(first["end"], end_t))
-        gap_end = max(start_t, min(second["start"], end_t))
-        if gap_end - gap_start <= float(min_pause):
-            continue
-        pause_rms = _rms_samples_inside(rms_per_sec, gap_start, gap_end, time_offset)
-        if pause_rms.size and loud_threshold > 0 and float(np.max(pause_rms)) > loud_threshold:
-            continue                       # a real sound event hides in this pause
-        cut_start = gap_start + float(pad)
-        cut_end = gap_end - float(pad)
-        if cut_end - cut_start < 0.1:
-            continue
-        cuts.append((cut_start, cut_end))
-
-    intervals = []
-    cursor = start_t
-    for cut_start, cut_end in cuts:
-        cut_start = max(cursor, cut_start)
-        cut_end = max(cut_start, cut_end)
-        if cut_start - cursor >= 0.1:
-            intervals.append((round(cursor, 3), round(cut_start, 3)))
-        cursor = max(cursor, cut_end)
-    if end_t - cursor >= 0.1:
-        intervals.append((round(cursor, 3), round(end_t, 3)))
-    if not intervals:
-        intervals = [(round(start_t, 3), round(end_t, 3))]
-    if len(intervals) == 1:
-        return intervals, clip_words
-
-    spans = []
-    elapsed = 0.0
-    for span_start, span_end in intervals:
-        spans.append((span_start, span_end, elapsed))
-        elapsed += span_end - span_start
-    total = elapsed
-
-    shifted_words = []
-    for word in clip_words:
-        new_start = _map_time_to_intervals(word["start"], spans, total)
-        new_end = _map_time_to_intervals(word["end"], spans, total)
-        if new_end - new_start < 0.05:
-            continue                       # the word itself lived inside the cut
-        shifted_words.append({"word": word["word"],
-                              "start": round(new_start, 3),
-                              "end": round(new_end, 3)})
-    return intervals, shifted_words
-
-
 def _deduplicate_candidates(candidates, iou_threshold=0.50):
     """Drops a candidate when >= iou_threshold of its shorter clip is already covered.
 
@@ -2668,10 +2489,8 @@ def _webcam_layout(position):
 
 
 def webcam_block_height(target_h, webcam_height_pct=30.0) -> int:
-    """Even pixel height of the webcam block: the seam the hook plate is anchored to.
-
-    Shared by the renderer and the subtitle builder, so the plate lands exactly on the
-    stitched border instead of a few pixels above or below it.
+    """Even pixel height of the webcam block: yuv420p needs even numbers, and the stacked
+    frame keeps the exact target height only when the seam sits on an even row.
     """
     try:
         height = int(round(float(target_h) * (float(webcam_height_pct) / 100.0)))
@@ -2757,6 +2576,215 @@ def webcam_crop_box(src_size, corner, target_w, webcam_h, zoom=1.0, offset_x=0.0
     return (x // 2 * 2, y // 2 * 2, w, h)
 
 
+# --- Webcam crop preview (one still frame) ---------------------------------
+
+# A preview is a sanity check before a 40-minute run, so it stays cheap: one frame,
+# one crop rectangle, no decoding of the whole clip.
+PREVIEW_MAX_WIDTH = 960
+PREVIEW_DEFAULT_FRACTION = 0.25          # frame position when the user leaves the second empty
+PREVIEW_ZONE_COLOR = (56, 189, 248)      # RGB — search zone (thin, cool)
+PREVIEW_BOX_COLOR = (250, 204, 21)       # RGB — the actual webcam crop (thick, bright)
+PREVIEW_FACE_COLOR = (34, 197, 94)       # RGB — detected face centre
+PREVIEW_ZONE_THICKNESS = 2
+PREVIEW_BOX_THICKNESS = 5
+
+
+def probe_video_duration(path: str):
+    """Duration in seconds from the container header, or None. Same probe as probe_video_size."""
+    try:
+        kwargs = {}
+        if IS_WINDOWS:
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        result = subprocess.run([FFMPEG_BIN, "-hide_banner", "-nostdin", "-i", path],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                timeout=60, **kwargs)
+        match = re.search(r"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)",
+                          result.stderr.decode("utf-8", "replace"))
+        if match:
+            hours, minutes, seconds = match.groups()
+            return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    except Exception:
+        return None
+    return None
+
+
+def webcam_preview_geometry(src_size, clip_format="9:16", webcam_pos="Верхний левый угол",
+                            webcam_height_pct=30.0, webcam_zoom=1.35,
+                            webcam_offset_x=0.0, webcam_offset_y=0.0, face=None):
+    """(zone, box) in source pixels: the search area and the exact crop of the webcam.
+
+    Both come from the render path itself (webcam_base_box / webcam_crop_box), so the
+    preview cannot drift away from what render_clip_ffmpeg will actually cut.
+    """
+    if not src_size:
+        return None, None
+    target_w, target_h = FORMAT_RESOLUTIONS.get(str(clip_format or "9:16"), (1080, 1920))
+    webcam_h = webcam_block_height(target_h, webcam_height_pct)
+    zone = webcam_base_box(src_size, webcam_pos, target_w, webcam_h)
+    box = webcam_crop_box(src_size, webcam_pos, target_w, webcam_h,
+                          webcam_zoom, webcam_offset_x, webcam_offset_y, face)
+    return zone, box
+
+
+def _draw_rect(canvas, rect, color, thickness):
+    """Rectangle drawn straight into a uint8 HxWx3 array — no cv2 dependency here."""
+    x, y, w, h = (int(v) for v in rect)
+    height, width = canvas.shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(width, x + w), min(height, y + h)
+    if x1 <= x0 or y1 <= y0:
+        return
+    t = max(1, int(thickness))
+    canvas[y0:y1, x0:min(x1, x0 + t)] = color
+    canvas[y0:y1, max(x0, x1 - t):x1] = color
+    canvas[y0:min(y1, y0 + t), x0:x1] = color
+    canvas[max(y0, y1 - t):y1, x0:x1] = color
+
+
+def draw_webcam_preview(frame, zone, box, face=None):
+    """Copy of the frame with the search zone and the crop rectangle drawn on top."""
+    if frame is None:
+        return None
+    canvas = np.array(frame, dtype=np.uint8, copy=True)
+    if zone:
+        _draw_rect(canvas, zone, PREVIEW_ZONE_COLOR, PREVIEW_ZONE_THICKNESS)
+    if box:
+        _draw_rect(canvas, box, PREVIEW_BOX_COLOR, PREVIEW_BOX_THICKNESS)
+    if face:
+        radius = max(4, min(canvas.shape[:2]) // 60)
+        _draw_rect(canvas, (int(face[0]) - radius, int(face[1]) - radius,
+                            radius * 2, radius * 2), PREVIEW_FACE_COLOR, 2)
+    return canvas
+
+
+def _grab_preview_frame_ffmpeg(video_path: str, seconds: float = 0.0):
+    """Fallback frame reader: FFmpeg writes one PNG, PIL decodes it."""
+    png_path = os.path.join(tempfile.mkdtemp(prefix="preview_"), "frame.png")
+    try:
+        cmd = [FFMPEG_BIN, "-y", "-hide_banner", "-nostdin", "-loglevel", "error"]
+        if seconds and seconds > 0:
+            cmd += ["-ss", "%.3f" % float(seconds)]
+        cmd += ["-i", video_path, "-frames:v", "1", png_path]
+        kwargs = {}
+        if IS_WINDOWS:
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                       timeout=120, **kwargs)
+        from PIL import Image  # noqa: PLC0415 — optional at import time, always present with gradio
+        with Image.open(png_path) as image:
+            return np.asarray(image.convert("RGB"), dtype=np.uint8)
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(os.path.dirname(png_path), ignore_errors=True)
+
+
+def grab_preview_frame(video_path: str, seconds: float = 0.0):
+    """One RGB frame as a numpy array, or None. OpenCV first, FFmpeg as the fallback."""
+    cv2 = _load_cv2()
+    if cv2 is not None:
+        try:
+            cap = cv2.VideoCapture(video_path)
+            try:
+                if seconds and seconds > 0:
+                    cap.set(cv2.CAP_PROP_POS_MSEC, float(seconds) * 1000.0)
+                ok, frame = cap.read()
+            finally:
+                cap.release()
+            if ok and frame is not None:
+                return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        except Exception:
+            pass
+    return _grab_preview_frame_ffmpeg(video_path, seconds)
+
+
+def _fit_preview(canvas, max_width: int = PREVIEW_MAX_WIDTH):
+    """Caps the preview width: a 4K still does not need to cross the wire at full size."""
+    if canvas is None:
+        return None
+    height, width = canvas.shape[:2]
+    # frames are downscaled by FFmpeg's own scaler below; without it fall back to slicing
+    if width <= max_width:
+        return canvas
+    try:
+        from PIL import Image  # noqa: PLC0415
+        scale = max_width / float(width)
+        resized = Image.fromarray(canvas).resize(
+            (max_width, max(1, int(round(height * scale)))), Image.LANCZOS)
+        return np.asarray(resized, dtype=np.uint8)
+    except Exception:
+        step = int(np.ceil(width / float(max_width)))
+        return canvas[::step, ::step]
+
+
+def preview_webcam_crop(
+    video_file,
+    local_path_input,
+    clip_format="9:16",
+    webcam_pos="Верхний левый угол",
+    webcam_height_pct=30.0,
+    webcam_zoom=1.35,
+    webcam_offset_x=0.0,
+    webcam_offset_y=0.0,
+    webcam_face_center=False,
+    preview_seconds=0,
+):
+    """One still frame with the webcam crop box drawn on it → (image, status markdown).
+
+    The rectangle comes from the same helpers the renderer uses, so a wrong zoom or a
+    wrong corner is visible before the first minute of encoding is spent.
+    """
+    raw_path, source_error = resolve_video_source(video_file, local_path_input)
+    if source_error:
+        return None, source_error
+    video_path = raw_path
+
+    duration = probe_video_duration(video_path)
+    try:
+        second = float(preview_seconds or 0)
+    except (TypeError, ValueError):
+        second = 0.0
+    if second <= 0:
+        second = (duration or 0.0) * PREVIEW_DEFAULT_FRACTION
+    if duration:
+        second = max(0.0, min(second, max(0.0, duration - 0.05)))
+
+    src_size = probe_video_size(video_path)
+    if not src_size:
+        return None, "⚠️ Не удалось определить размер кадра — предпросмотр недоступен."
+
+    frame = grab_preview_frame(video_path, second)
+    if frame is None:
+        return None, "⚠️ Не удалось прочитать кадр из видео."
+
+    target_w, target_h = FORMAT_RESOLUTIONS.get(str(clip_format or "9:16"), (1080, 1920))
+    webcam_h = webcam_block_height(target_h, webcam_height_pct)
+
+    face = None
+    if webcam_face_center:
+        # same frame first (exactly what the user sees), then the render-path 3-sample search
+        zone_box = webcam_base_box(src_size, webcam_pos, target_w, webcam_h)
+        face = detect_face_group(video_path, zone_box, second)
+        if face is None:
+            face = find_webcam_face(video_path, src_size, webcam_pos, target_w, webcam_h,
+                                    second, second + 1.0)
+
+    zone, box = webcam_preview_geometry(src_size, clip_format, webcam_pos, webcam_height_pct,
+                                        webcam_zoom, webcam_offset_x, webcam_offset_y, face)
+    canvas = _fit_preview(draw_webcam_preview(frame, zone, box, face))
+
+    notes = ["кадр %s" % _format_mmss(second), "источник %d×%d" % (src_size[0], src_size[1])]
+    if box:
+        notes.append("рамка %d×%d в (%d, %d)" % (box[2], box[3], box[0], box[1]))
+    if face:
+        notes.append("рамка наведена на лицо")
+    elif webcam_face_center:
+        notes.append("лицо не найдено — рамка по смещениям")
+    if str(clip_format or "") in WIDE_FORMATS:
+        notes.append("⚠️ для %s режим «Вебка сверху» отключён: вебка уже внутри кадра" % clip_format)
+    return canvas, "👁 Предпросмотр: " + "; ".join(notes)
+
+
 SUBTITLE_PRESETS = {
     "Hormozi (жёлтый акцент)": {
         "font": "Arial Black",
@@ -2785,14 +2813,200 @@ SUBTITLE_PRESETS = {
 }
 
 DEFAULT_SUBTITLE_STYLE = "Hormozi (жёлтый акцент)"
-# Hook plate: the LLM title rides on top of the first seconds of the clip to stop the scroll
-HOOK_TITLE_SECONDS = 2.8
-HOOK_TITLE_MAX_CHARS = 18
-HOOK_TITLE_MAX_LINES = 2
-HOOK_MARGIN_FRACTION = 0.12
-HOOK_TOP_MIN_MARGIN = 120
 
 
+# --- Presets (presets.json) ------------------------------------------------
+
+# presets.json lives next to app.py and is git-ignored: it holds personal geometry for
+# this machine's streams, not project defaults.
+PRESETS_FILE = os.path.join(CURRENT_DIR, "presets.json")
+PRESET_FIELDS = (
+    "clip_format", "crop_offset", "layout_mode", "webcam_pos", "webcam_height_pct",
+    "webcam_zoom", "webcam_face_center", "webcam_offset_x", "webcam_offset_y",
+    "subtitle_style", "subtitle_font_size", "margin_v",
+)
+# Type of each field is taken from the widget default, so a hand-edited file cannot feed
+# a string into a slider or a bool into a dropdown.
+PRESET_FALLBACKS = {
+    "clip_format": "9:16",
+    "crop_offset": "Авто-трекинг",
+    "layout_mode": "Обычный кроп",
+    "webcam_pos": "Верхний левый угол",
+    "webcam_height_pct": 30,
+    "webcam_zoom": 1.35,
+    "webcam_face_center": False,
+    "webcam_offset_x": 0,
+    "webcam_offset_y": 0,
+    "subtitle_style": DEFAULT_SUBTITLE_STYLE,
+    "subtitle_font_size": 68,
+    "margin_v": 420,
+}
+
+
+def _presets_path(path=None) -> str:
+    return path or PRESETS_FILE
+
+
+def _normalise_preset(values) -> dict:
+    """Keeps known keys only and restores the widget type of each value."""
+    preset = dict(PRESET_FALLBACKS)
+    if not isinstance(values, dict):
+        return preset
+    for field in PRESET_FIELDS:
+        if field not in values:
+            continue
+        fallback = PRESET_FALLBACKS[field]
+        raw = values[field]
+        try:
+            if isinstance(fallback, bool):
+                preset[field] = bool(raw)
+            elif isinstance(fallback, float):
+                preset[field] = float(raw)
+            elif isinstance(fallback, int):
+                preset[field] = int(round(float(raw)))
+            else:
+                text = str(raw or "").strip()
+                preset[field] = text or fallback
+        except (TypeError, ValueError):
+            preset[field] = fallback
+    return preset
+
+
+def load_presets(path=None) -> dict:
+    """{name: normalised settings}. A missing or broken file is simply "no presets"."""
+    try:
+        with open(_presets_path(path), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    presets = {}
+    for name, values in data.items():
+        if isinstance(name, str) and name.strip():
+            presets[name.strip()] = _normalise_preset(values)
+    return presets
+
+
+def save_presets(presets, path=None) -> None:
+    """Atomic write: an interrupted save must not leave a half-written presets.json."""
+    target = _presets_path(path)
+    folder = os.path.dirname(target)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    tmp_path = target + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(presets, handle, ensure_ascii=False, indent=2, sort_keys=True)
+    os.replace(tmp_path, target)
+
+
+def preset_choices(path=None):
+    return sorted(load_presets(path))
+
+
+def save_preset(name, values, path=None):
+    """(presets, status). An empty name is rejected instead of overwriting a preset."""
+    clean = str(name or "").strip()
+    presets = load_presets(path)
+    if not clean:
+        return presets, "⚠️ Введите имя пресета — сохранять нечего."
+    presets[clean] = _normalise_preset(values)
+    try:
+        save_presets(presets, path)
+    except OSError as exc:
+        return presets, "⚠️ Не удалось записать пресеты: %s" % exc
+    return presets, "💾 Пресет «%s» сохранён." % clean
+
+
+def delete_preset(name, path=None):
+    """(presets, status). Deleting a preset that is not there is a no-op, not an error."""
+    clean = str(name or "").strip()
+    presets = load_presets(path)
+    if not clean or clean not in presets:
+        return presets, "⚠️ Пресет не выбран — удалять нечего."
+    presets.pop(clean, None)
+    try:
+        save_presets(presets, path)
+    except OSError as exc:
+        return presets, "⚠️ Не удалось записать пресеты: %s" % exc
+    return presets, "🗑 Пресет «%s» удалён." % clean
+
+
+def read_preset(name, path=None):
+    """(values in PRESET_FIELDS order, status). Unknown name → defaults, not an exception."""
+    clean = str(name or "").strip()
+    presets = load_presets(path)
+    if clean not in presets:
+        return [PRESET_FALLBACKS[field] for field in PRESET_FIELDS], "⚠️ Пресет не найден."
+    preset = presets[clean]
+    return [preset[field] for field in PRESET_FIELDS], "✅ Пресет «%s» загружен." % clean
+
+
+def preset_update(presets, selected=None, clear_selection=False):
+    """Dropdown update.
+
+    Gradio 6 only treats a dict carrying __type__ == "update" as a property update; a bare
+    dict is taken as the new *value* and then fails the choices check.
+    """
+    names = sorted(presets)
+    if clear_selection:
+        # After a delete nothing is active: auto-picking the next preset would replace the
+        # confirmation with "preset loaded" and quietly rewrite the user's own geometry.
+        return gr.update(choices=names, value=None)
+    if selected not in names:
+        selected = names[0] if names else None
+    return gr.update(choices=names, value=selected)
+
+
+def ui_save_preset(name, clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
+                   webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
+                   subtitle_style, subtitle_font_size, margin_v):
+    presets, status = save_preset(name, {
+        "clip_format": clip_format,
+        "crop_offset": crop_offset,
+        "layout_mode": layout_mode,
+        "webcam_pos": webcam_pos,
+        "webcam_height_pct": webcam_height_pct,
+        "webcam_zoom": webcam_zoom,
+        "webcam_face_center": webcam_face_center,
+        "webcam_offset_x": webcam_offset_x,
+        "webcam_offset_y": webcam_offset_y,
+        "subtitle_style": subtitle_style,
+        "subtitle_font_size": subtitle_font_size,
+        "margin_v": margin_v,
+    })
+    return preset_update(presets, str(name or "").strip()), status
+
+
+def ui_delete_preset(name):
+    presets, status = delete_preset(name)
+    return preset_update(presets, None, clear_selection=True), status
+
+
+def ui_apply_preset(name):
+    """Widget values + status. An empty or unknown selection leaves the form untouched."""
+    values, status = read_preset(name)
+    if status.startswith("\u26a0"):
+        return tuple(gr.skip() for _ in range(len(PRESET_FIELDS) + 1))
+    return tuple(values) + (status,)
+
+
+# --- Output folder ---------------------------------------------------------
+
+def open_output_folder(folder=None):
+    """Opens the clips folder in Explorer / Finder / the desktop file manager."""
+    path = folder or os.path.join(CURRENT_DIR, "output")
+    try:
+        os.makedirs(path, exist_ok=True)
+        if IS_WINDOWS and hasattr(os, "startfile"):
+            os.startfile(path)                                   # noqa: S606 — local folder
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception as exc:
+        return "⚠️ Не удалось открыть папку: %s" % exc
+    return "📂 Открыл папку `%s`" % path
 def _group_subtitle_phrases(words, max_chars, max_duration=4.0):
     """Splits words into phrases of at most two lines, breaking on punctuation or duration."""
     phrases = []
@@ -2856,60 +3070,9 @@ def _render_karaoke_text(lines, accent_index, preset):
     return "\\N".join(rendered_lines)
 
 
-def hook_title_margin(target_h, webcam_h=None, box_pad=0) -> int:
-    """Top text margin (px) of the hook plate in the ASS frame.
-
-    With a webcam block the plate is anchored on the seam: box_pad (the opaque-box outline)
-    keeps the visible edge exactly at webcam_h instead of biting into the webcam block.
-    In a normal crop the plate sits in the upper third, below the social-network UI strip.
-    """
-    if webcam_h:
-        seam = int(round(float(webcam_h))) + max(0, int(box_pad))
-        return max(0, min(seam, int(target_h) - 1))
-    return max(HOOK_TOP_MIN_MARGIN, int(round(float(target_h) * HOOK_MARGIN_FRACTION)))
-
-
-def _hook_title_lines(title, max_chars=HOOK_TITLE_MAX_CHARS, max_lines=HOOK_TITLE_MAX_LINES):
-    """Uppercase title split into 1-2 short lines; a too-long title is cut with an ellipsis."""
-    words = [word for word in (title or "").upper().split() if word]
-    if not words:
-        return []
-    lines = []
-    remaining = list(words)
-    while remaining and len(lines) < max_lines:
-        line = remaining.pop(0)
-        while remaining and len(line) + 1 + len(remaining[0]) <= max_chars:
-            line += " " + remaining.pop(0)
-        if len(line) > max_chars:          # a single word longer than the line
-            line = line[:max(1, max_chars - 1)].rstrip() + "…"
-        lines.append(line)
-    if remaining and not lines[-1].endswith("…"):
-        last = lines[-1][:max(1, max_chars - 1)].rstrip()
-        lines[-1] = last + "…"
-    return lines
-
-
-def _hook_title_text(lines, preset) -> str:
-    """ASS text for the plate: accent colour on the first word, soft ASS line breaks."""
-    first, _, rest = lines[0].partition(" ")
-    text = (f"{{\\fad(150,250)}}{{\\c{preset['accent']}}}{first}"
-            f"{{\\c{preset['primary']}}}")
-    if rest:
-        text += " " + rest
-    for line in lines[1:]:
-        text += "\\N" + line
-    return text
-
-
 def create_ass_subtitles(words, start_t, end_t, output_ass_path, margin_v=420, target_w=1080,
-                         target_h=1920, style_name=None, font_size=None,
-                         hook_title="", hook_enabled=True, hook_webcam_h=None):
-    """Builds a karaoke ASS file: 1-2 short lines per phrase, the spoken word highlighted.
-
-    hook_title (the LLM clip title) is drawn as a separate HookTitle style in the first
-    HOOK_TITLE_SECONDS seconds: bold, opaque dark plate, accent on the first word, gentle
-    fade in/out. An empty title or hook_enabled=False leaves the file exactly as before.
-    """
+                         target_h=1920, style_name=None, font_size=None):
+    """Builds a karaoke ASS file: 1-2 short lines per phrase, the spoken word highlighted."""
     preset = SUBTITLE_PRESETS.get(style_name) or SUBTITLE_PRESETS[DEFAULT_SUBTITLE_STYLE]
 
     clip_words = [w for w in words if w["end"] > start_t and w["start"] < end_t]
@@ -2924,23 +3087,6 @@ def create_ass_subtitles(words, start_t, end_t, output_ass_path, margin_v=420, t
     max_chars = int(usable_width / max(8.0, 0.60 * scaled_fontsize))
     max_chars = max(12, min(22, max_chars))
 
-    # --- hook plate -------------------------------------------------------------
-    hook_event = ""
-    hook_style_line = ""
-    hook_lines = _hook_title_lines(hook_title) if hook_enabled else []
-    if hook_lines:
-        hook_fontsize = max(28, int(round(scaled_fontsize * 1.25)))
-        hook_outline = max(4, int(preset["outline_width"]) + 3)
-        hook_margin = hook_title_margin(target_h, hook_webcam_h, box_pad=hook_outline)
-        hook_style_line = (
-            "Style: HookTitle,{font},{size},&H00FFFFFF,&H00FFFFFF,&H1A000000,&HFF000000,"
-            "-1,0,0,0,100,100,0,0,3,{outline},0,8,40,40,{margin},1\n"
-        ).format(font=preset["font"], size=hook_fontsize, outline=hook_outline,
-                 margin=hook_margin)
-        hook_event = ("Dialogue: 0,0:00:00.00,%s,HookTitle,,0,0,0,,%s"
-                      % (format_ass_timestamp(HOOK_TITLE_SECONDS),
-                         _hook_title_text(hook_lines, preset)))
-
     ass_header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {target_w}
@@ -2951,12 +3097,12 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,{preset["font"]},{scaled_fontsize},{preset["primary"]},{preset["primary"]},&H00000000,&H50000000,-1,0,0,0,100,100,0,0,1,{preset["outline_width"]},{preset["shadow"]},2,30,30,{scaled_margin_v},1
-{hook_style_line}
+
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     clip_duration = end_t - start_t
-    events = [hook_event] if hook_event else []
+    events = []
 
     for phrase in _group_subtitle_phrases(clip_words, max_chars):
         lines = _wrap_phrase_lines(phrase, max_chars)
@@ -3019,45 +3165,6 @@ def build_loudnorm_filter(measured) -> str:
             ":linear=true:print_format=none")
 
 
-def _jump_cut_filtergraph(intervals, has_audio, splits=0, loudnorm=""):
-    """trim / atrim + setpts / asetpts + concat: one continuous stream of the kept parts.
-
-    intervals are clip-local seconds (0 = first frame of the -ss seek). Returns
-    (graph, video_label, audio_label): audio_label is None when the source has no audio,
-    and splits > 0 hands out that many labelled copies of the cut video for layouts that
-    read the same picture twice (webcam block + main crop).
-    """
-    count = len(intervals)
-    parts = []
-    video_refs = []
-    for index, (start, end) in enumerate(intervals):
-        parts.append(f"[0:v]trim=start={float(start):.3f}:end={float(end):.3f},"
-                     f"setpts=PTS-STARTPTS[cv{index}]")
-        video_refs.append(f"[cv{index}]")
-    parts.append("".join(video_refs) + f"concat=n={count}:v=1:a=0[vcut]")
-
-    audio_label = None
-    if has_audio:
-        audio_refs = []
-        for index, (start, end) in enumerate(intervals):
-            parts.append(f"[0:a]atrim=start={float(start):.3f}:end={float(end):.3f},"
-                         f"asetpts=PTS-STARTPTS[ca{index}]")
-            audio_refs.append(f"[ca{index}]")
-        parts.append("".join(audio_refs) + f"concat=n={count}:v=0:a=1[acut]")
-        audio_label = "[acut]"
-        if loudnorm:
-            # -af cannot touch a stream that already comes from a complex filtergraph
-            parts.append(f"[acut]{loudnorm}[acuta]")
-            audio_label = "[acuta]"
-
-    video_label = "[vcut]"
-    if splits > 1:
-        labels = [f"[vcut{index}]" for index in range(splits)]
-        parts.append(f"[vcut]split={splits}" + "".join(labels))
-        video_label = labels
-    return ";".join(parts), video_label, audio_label
-
-
 def render_clip_ffmpeg(
     video_path: str,
     start_t: float,
@@ -3073,8 +3180,6 @@ def render_clip_ffmpeg(
     webcam_offset_x: float = 0.0,
     webcam_offset_y: float = 0.0,
     webcam_face_center: bool = False,
-    jump_cuts: bool = False,
-    jump_cut_intervals=None,
     progress_cb=None
 ):
     """Renders formatted clip with optional horizontal tracking, streamer webcam layout, and burned-in ASS subtitles using FFmpeg."""
@@ -3082,26 +3187,17 @@ def render_clip_ffmpeg(
     target_w, target_h = FORMAT_RESOLUTIONS.get(clip_format, (1080, 1920))
     # two-pass loudness normalisation (-14 LUFS), only when the source actually has audio
     has_audio = probe_has_audio(video_path)
-    # loudnorm is measured on the untouched source; it runs as -af on the plain chain and as
-    # a graph node when the audio comes out of the jump-cut concat (-af cannot touch that)
+    # one continuous take: loudnorm is measured on the untouched source and applied as -af
     loudnorm = build_loudnorm_filter(measure_loudness(video_path, start_t, end_t)) if has_audio else ""
     audio_args = ["-af", loudnorm] if has_audio else []
-
-    # Jump cuts: only the kept parts are decoded, the dropped silence never reaches the encoder.
-    # Intervals arrive on the absolute timeline; -ss/-to put the filter timeline at clip-local 0.
-    kept = [(float(item[0]), float(item[1])) for item in (jump_cut_intervals or [])
-            if float(item[1]) - float(item[0]) > 0.05]
-    cut_intervals = None
-    if jump_cuts and len(kept) > 1:
-        cut_intervals = [(max(0.0, start - start_t), max(0.0, end - start_t))
-                         for start, end in kept]
 
     encoder_args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
                     "-c:a", "aac", "-b:a", "192k"]
     encode_tail = encoder_args + audio_args + OUTPUT_VIDEO_FLAGS + [output_mp4]
-    encode_tail_cut = encoder_args + OUTPUT_VIDEO_FLAGS + [output_mp4]
 
-    use_webcam_layout = layout_mode == "Вебка сверху"
+    # 1:1 and 16:9 keep the streamer inside the picture already: stacking the webcam on
+    # top would show the same face twice, so these formats always fall back to a crop.
+    use_webcam_layout = (layout_mode == "Вебка сверху" and clip_format not in WIDE_FORMATS)
     src_size = None
     face_point = None
     webcam_h = webcam_block_height(target_h, webcam_height_pct)
@@ -3137,12 +3233,7 @@ def render_clip_ffmpeg(
         cam_ar = target_w / float(webcam_h)
         main_ar = target_w / float(main_h)
 
-        if cut_intervals:
-            jump_graph, video_labels, audio_cut = _jump_cut_filtergraph(
-                cut_intervals, has_audio, splits=2, loudnorm=loudnorm)
-            video_in_webcam, video_in_main = video_labels
-        else:
-            jump_graph, video_in_webcam, video_in_main, audio_cut = "", "[0:v]", "[0:v]", None
+        video_in_webcam, video_in_main = "[0:v]", "[0:v]"
 
         crop = webcam_crop_box(src_size, webcam_pos, target_w, webcam_h,
                                webcam_zoom, webcam_offset_x, webcam_offset_y, face_point)
@@ -3177,8 +3268,7 @@ def render_clip_ffmpeg(
         vstack_subs = (f"[webcam][main]vstack=inputs=2,setsar=1[stacked];"
                        f"[stacked]subtitles='{escaped_ass}'[v]")
 
-        filter_complex_str = ";".join(
-            part for part in (jump_graph, webcam_crop, main_crop, vstack_subs) if part)
+        filter_complex_str = ";".join((webcam_crop, main_crop, vstack_subs))
 
         cmd = [
             FFMPEG_BIN, "-y",
@@ -3187,7 +3277,8 @@ def render_clip_ffmpeg(
             "-i", video_path,
             "-filter_complex", filter_complex_str,
             "-map", "[v]",
-        ] + (["-map", audio_cut] if audio_cut else ["-map", "0:a?"]) + encode_tail_cut
+            "-map", "0:a?",
+        ] + encode_tail
     else:
         if clip_format == "9:16":
             crop_scale_filter = f"crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='{x_expr}':y='(ih-oh)/2',scale=1080:1920,setsar=1"
@@ -3200,29 +3291,15 @@ def render_clip_ffmpeg(
         else:
             crop_scale_filter = f"crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='{x_expr}':y='(ih-oh)/2',scale={target_w}:{target_h},setsar=1"
 
-        if cut_intervals:
-            jump_graph, video_label, audio_cut = _jump_cut_filtergraph(
-                cut_intervals, has_audio, loudnorm=loudnorm)
-            filter_complex_str = (f"{jump_graph};{video_label}{crop_scale_filter},"
-                                  f"subtitles='{escaped_ass}'[v]")
-            cmd = [
-                FFMPEG_BIN, "-y",
-                "-ss", f"{start_t:.3f}",
-                "-to", f"{end_t:.3f}",
-                "-i", video_path,
-                "-filter_complex", filter_complex_str,
-                "-map", "[v]",
-            ] + (["-map", audio_cut] if audio_cut else ["-map", "0:a?"]) + encode_tail_cut
-        else:
-            vf_filter = f"{crop_scale_filter},subtitles='{escaped_ass}'"
+        vf_filter = f"{crop_scale_filter},subtitles='{escaped_ass}'"
 
-            cmd = [
-                FFMPEG_BIN, "-y",
-                "-ss", f"{start_t:.3f}",
-                "-to", f"{end_t:.3f}",
-                "-i", video_path,
-                "-vf", vf_filter,
-            ] + encode_tail
+        cmd = [
+            FFMPEG_BIN, "-y",
+            "-ss", f"{start_t:.3f}",
+            "-to", f"{end_t:.3f}",
+            "-i", video_path,
+            "-vf", vf_filter,
+        ] + encode_tail
 
     run_ffmpeg_with_progress(cmd, end_t - start_t, progress_cb=progress_cb)
 
@@ -3319,9 +3396,7 @@ def process_video(
     webcam_face_center,
     subtitle_style,
     subtitle_font_size,
-    show_hook_title=True,
     whisper_language=DEFAULT_WHISPER_LANGUAGE,
-    jump_cuts=False,
     use_llm=False,
     llm_provider=None,
     llm_model="",
@@ -3350,8 +3425,6 @@ def process_video(
     llm_base_url = str(llm_base_url or "").strip()
     llm_key_input = str(llm_key_input or "").strip()
     language_label = str(whisper_language or "").strip()
-    show_hook_title = bool(show_hook_title)
-    jump_cuts = bool(jump_cuts)
     use_llm = bool(use_llm)
     webcam_face_center = bool(webcam_face_center)
 
@@ -3605,8 +3678,6 @@ def process_video(
                     if verdict:
                         cand["score"] = verdict.get("score", cand["score"])
                         cand["title"] = verdict.get("title", "")
-                        # hook / punchline trimming: the model may cut dead air on both edges
-                        apply_verdict_trim(cand, verdict)
                 clips_meta.sort(key=lambda c: c["score"], reverse=True)
 
                 # sentence windows start on every segment, so the best picks often overlap:
@@ -3680,7 +3751,7 @@ def process_video(
 
         yield emit_step(4, "🎬", "Найдено %d клипов, рендер клипа 1/%d"
                         % (total_found, total_found),
-                        "Кроп по лицам, субтитры, хук-заголовок, нормализация звука.", 65)
+                        "Кроп по лицам, субтитры, нормализация звука.", 65)
 
         for idx, clip_info in enumerate(clips_meta, start=1):
             if STOP_EVENT.is_set():
@@ -3699,39 +3770,19 @@ def process_video(
             clip_progress(0.0)
 
             ass_file = os.path.join(temp_dir, f"clip_{idx}.ass")
-            # jump cuts drop the long pauses, so the subtitles move onto the short timeline
-            cut_intervals = None
-            ass_words = words
-            ass_start = clip_info["start"]
-            ass_end = clip_info["end"]
+            # the clip is one continuous take: subtitles ride the same timeline as the frame
             rendered_duration = clip_info["duration"]
-            if jump_cuts:
-                cut_intervals, retimed_words = build_jump_cut_intervals(
-                    words, rms_per_sec, clip_info["start"], clip_info["end"],
-                    time_offset=extract_start)
-                if len(cut_intervals) > 1:
-                    ass_words = retimed_words
-                    ass_start = 0.0
-                    ass_end = sum(end - start for start, end in cut_intervals)
-                    rendered_duration = ass_end
-                else:
-                    cut_intervals = None
 
             create_ass_subtitles(
-                words=ass_words,
-                start_t=ass_start,
-                end_t=ass_end,
+                words=words,
+                start_t=clip_info["start"],
+                end_t=clip_info["end"],
                 output_ass_path=ass_file,
                 margin_v=margin_v,
                 target_w=target_w,
                 target_h=target_h,
                 style_name=subtitle_style,
-                font_size=subtitle_font_size,
-                hook_title=clip_info.get("title", ""),
-                hook_enabled=show_hook_title,
-                # the plate sits on the seam only when the render really stacks the webcam
-                hook_webcam_h=(webcam_block_height(target_h, webcam_height_pct)
-                               if layout_mode == "Вебка сверху" else None)
+                font_size=subtitle_font_size
             )
 
             prefix = f"clip_{idx}_score{clip_info['score']}"
@@ -3757,8 +3808,6 @@ def process_video(
                     webcam_offset_x=webcam_offset_x,
                     webcam_offset_y=webcam_offset_y,
                     webcam_face_center=webcam_face_center,
-                    jump_cuts=bool(cut_intervals),
-                    jump_cut_intervals=cut_intervals,
                     progress_cb=clip_progress
                 )
 
@@ -3871,17 +3920,42 @@ body, .gradio-container {
     border: 1px solid #334155 !important;
     border-radius: 12px !important;
 }
+/* compact panels: the left column must fit a 900px-tall window without scrolling
+   through a wall of sliders */
+.preset-panel {
+    padding: 10px 12px !important;
+    margin-bottom: 8px !important;
+    background: #1e293b !important;
+    border: 1px solid #334155 !important;
+    border-radius: 12px !important;
+}
+.preset-status, .preset-status p {
+    font-size: 12px !important;
+    line-height: 1.35 !important;
+    margin: 4px 0 0 0 !important;
+    color: #94a3b8 !important;
+    min-height: 0 !important;
+}
+.left-panel .tabs {
+    margin-top: 6px !important;
+}
+.left-panel .tab-item {
+    padding: 8px 10px !important;
+}
+.left-panel label span {
+    font-size: 12px !important;
+}
 """
 
-with gr.Blocks(title="Opus Clip Local — Автоматическая нарезка клипов") as demo:
+with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as demo:
     gr.Markdown(
         """
-        # 🎬 Opus Clip Local
-        ### Нарезка длинных видео на вирусящиеся клипы с AI субтитрами
+        # 🎬 BurmaldaCutter
+        ### Длинный стрим → вертикальные клипы с AI-субтитрами
         """
     )
     with gr.Row():
-        with gr.Column(scale=1):
+        with gr.Column(scale=1, elem_classes=["left-panel"]):
             face_ok = face_detection_available()
             video_input = gr.File(
                 file_count="single",
@@ -3896,181 +3970,214 @@ with gr.Blocks(title="Opus Clip Local — Автоматическая наре�
                 placeholder=r"C:\Video\запись.mp4",
                 info="Для больших файлов надёжнее и быстрее: без копирования через браузер и без блокировок в Temp"
             )
-            with gr.Accordion("⚙️ Настройки нарезки", open=True):
-                with gr.Row():
-                    clip_format = gr.Dropdown(
-                        choices=["9:16", "4:5", "1:1", "16:9"],
-                        value="9:16",
-                        label="Формат клипа",
-                        info="Соотношение сторон"
-                    )
-                    crop_offset = gr.Dropdown(
-                        choices=["Авто-трекинг", "Центр", "Левее", "Правее"],
-                        value="Авто-трекинг",
-                        label="Позиция обрезки (Crop Offset)",
-                        info="Смещение или авто-трекинг"
-                    )
-                with gr.Row():
-                    layout_mode = gr.Dropdown(
-                        choices=["Обычный кроп", "Вебка сверху"],
-                        value="Обычный кроп",
-                        label="Режим компоновки кадра",
-                        info="Стиль размещения контента"
-                    )
-                    webcam_pos = gr.Dropdown(
-                        choices=["Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
-                                 "Нижний правый угол", "По центру слева", "По центру справа"],
-                        value="Верхний левый угол",
-                        label="Позиция веб-камеры в исходнике",
-                        info="Угол или центральная зона (треть экрана) — откуда вырезать вебку"
-                    )
-                webcam_height_pct = gr.Slider(
-                    minimum=20,
-                    maximum=40,
-                    value=30,
-                    step=5,
-                    label="Высота веб-камеры (%)",
-                    info="Доля высоты итогового видео"
-                )
-                with gr.Row():
-                    webcam_zoom = gr.Slider(
-                        minimum=1.0,
-                        maximum=2.2,
-                        value=1.35,
-                        step=0.05,
-                        label="Зум веб-камеры",
-                        info="Больше — плотнее рамка вокруг лица, меньше фона и рамок браузера"
-                    )
-                    webcam_face_center = gr.Checkbox(
-                        value=False,
-                        label="Автоцентр вебки по лицу",
-                        info=("YuNet-детектор OpenCV сам наводит рамку на стримера" if face_ok
-                              else "OpenCV не найден — автоцентр недоступен")
-                    )
-                with gr.Row():
-                    webcam_offset_x = gr.Slider(
-                        minimum=0,
-                        maximum=100,
-                        value=0,
-                        step=1,
-                        label="Смещение вебки по X (%)",
-                        info="0 — вплотную к краю кадра, 100 — максимально к центру"
-                    )
-                    webcam_offset_y = gr.Slider(
-                        minimum=0,
-                        maximum=100,
-                        value=0,
-                        step=1,
-                        label="Смещение вебки по Y (%)",
-                        info="0 — к верхней кромке зоны, 100 — к нижней (для «по центру» зона = 20–80 % высоты)"
-                    )
-                juicy_threshold = gr.Slider(
-                    minimum=50,
-                    maximum=95,
-                    value=75,
-                    step=1,
-                    label="Порог сочности (Score min threshold)",
-                    info="Забирает все моменты выше этого балла"
-                )
-                target_length = gr.Slider(
-                    minimum=20,
-                    maximum=60,
-                    value=40,
-                    step=5,
-                    label="Желаемая длина клипа (сек)",
-                    info="Длина нарезанных отрезков"
-                )
-                margin_v = gr.Number(
-                    value=420,
-                    label="Отступ субтитров снизу MarginV (px)",
-                    info="Оставляет чистое место под баннеры"
-                )
-                with gr.Row():
-                    subtitle_style = gr.Dropdown(
-                        choices=list(SUBTITLE_PRESETS.keys()),
-                        value=DEFAULT_SUBTITLE_STYLE,
-                        label="Стиль субтитров",
-                        info="Акцентное слово подсвечивается и «подпрыгивает»"
-                    )
-                    subtitle_font_size = gr.Slider(
-                        minimum=40,
-                        maximum=110,
-                        value=68,
-                        step=2,
-                        label="Размер шрифта субтитров",
-                        info="Пиксели при ширине 1080"
-                    )
-                show_hook_title = gr.Checkbox(
-                    value=True,
-                    label="Хук-заголовок в начале клипа (2.8 с)",
-                    info="Показывает заголовок от LLM поверх кадра в первые секунды для удержания внимания"
-                )
-                whisper_language = gr.Dropdown(
-                    choices=list(WHISPER_LANGUAGE_CHOICES.keys()),
-                    value=DEFAULT_WHISPER_LANGUAGE,
-                    label="Язык распознавания Whisper",
-                    info=("ru — русская речь, автоопределение — игры и микс языков, "
-                          "en — английская речь")
-                )
-                jump_cuts = gr.Checkbox(
-                    value=False,
-                    label="Ускорить темп: вырезать паузы > 1 с",
-                    info="Jump-cuts внутри клипа: тишина выпадает, субтитры пересчитываются"
-                )
-                max_clips = gr.Number(
-                    value=0,
-                    precision=0,
-                    label="Максимум клипов (0 = без ограничений)",
-                    info="Лимит количества клипов"
-                )
-                with gr.Row():
-                    range_start_input = gr.Textbox(
-                        value="",
-                        label="Начало интервала (сек или MM:SS)",
-                        placeholder="0 или 01:20",
-                        info="Необязательно"
-                    )
-                    range_end_input = gr.Textbox(
-                        value="",
-                        label="Конец интервала (сек или MM:SS)",
-                        placeholder="600 или 15:00",
-                        info="Необязательно"
-                    )
 
-            with gr.Accordion("🤖 LLM-отбор моментов (OpenAI-совместимый)", open=False):
-                llm_provider = gr.Dropdown(
-                    choices=list(LLM_PROVIDERS.keys()),
-                    value=DEFAULT_LLM_PROVIDER,
-                    label="Провайдер LLM",
-                    info="Groq / Cerebras — бесплатные тарифы, Ollama — локально и без лимитов"
-                )
+            # Presets sit above the tabs: switching a whole set is a one-click action,
+            # while every individual knob stays visible inside its own tab.
+            with gr.Group(elem_classes=["preset-panel"]):
                 with gr.Row():
-                    llm_model = gr.Textbox(
-                        value=LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["model"],
-                        label="Модель",
-                        info="Любой id модели у выбранного провайдера"
+                    preset_dropdown = gr.Dropdown(
+                        choices=preset_choices(),
+                        value=None,
+                        label="Пресет настроек",
+                        info="Кадр, вебка и субтитры",
+                        scale=3
                     )
-                    llm_key_input = gr.Textbox(
-                        value=os.environ.get(LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["key_env"], ""),
-                        type="password",
-                        label="API Key провайдера",
-                        info="Для Ollama не нужен; можно задать в .env (GROQ_API_KEY и т.п.)"
+                    preset_name_input = gr.Textbox(
+                        value="",
+                        label="Имя пресета",
+                        placeholder="например: CS2 — вебка слева",
+                        scale=2
                     )
-                llm_base_url = gr.Textbox(
-                    value=LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["base_url"],
-                    label="Base URL (OpenAI-совместимый)",
-                    info="Подставляется автоматически при смене провайдера"
-                )
-                use_llm = gr.Checkbox(
-                    value=bool(llm_api_key(DEFAULT_LLM_PROVIDER)),
-                    label="Умный LLM-отбор моментов",
-                    info="Один запрос на ролик: отсев рекламы, оценка хука, заголовки клипов"
-                )
-                llm_provider.change(
-                    fn=llm_provider_fields,
-                    inputs=[llm_provider],
-                    outputs=[llm_model, llm_base_url, llm_key_input]
-                )
+                with gr.Row():
+                    preset_save_btn = gr.Button("💾 Сохранить", size="sm", scale=1)
+                    preset_delete_btn = gr.Button("🗑 Удалить", size="sm", scale=1, variant="stop")
+                preset_status = gr.Markdown("", elem_classes=["preset-status"])
+
+            with gr.Tabs():
+                with gr.Tab("🎥 Кадр и вебка"):
+                    with gr.Row():
+                        clip_format = gr.Dropdown(
+                            choices=["9:16", "4:5", "1:1", "16:9"],
+                            value="9:16",
+                            label="Формат клипа",
+                            info="1:1 и 16:9 всегда без вебки сверху"
+                        )
+                        crop_offset = gr.Dropdown(
+                            choices=["Авто-трекинг", "Центр", "Левее", "Правее"],
+                            value="Авто-трекинг",
+                            label="Позиция обрезки (Crop Offset)",
+                            info="Смещение или авто-трекинг"
+                        )
+                    with gr.Row():
+                        layout_mode = gr.Dropdown(
+                            choices=["Обычный кроп", "Вебка сверху"],
+                            value="Обычный кроп",
+                            label="Режим компоновки кадра",
+                            info="Стиль размещения контента"
+                        )
+                        webcam_pos = gr.Dropdown(
+                            choices=["Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
+                                     "Нижний правый угол", "По центру слева", "По центру справа"],
+                            value="Верхний левый угол",
+                            label="Позиция веб-камеры в исходнике",
+                            info="Угол или центральная зона (треть экрана) — откуда вырезать вебку"
+                        )
+                    webcam_height_pct = gr.Slider(
+                        minimum=20,
+                        maximum=40,
+                        value=30,
+                        step=5,
+                        label="Высота веб-камеры (%)",
+                        info="Доля высоты итогового видео"
+                    )
+                    with gr.Row():
+                        webcam_zoom = gr.Slider(
+                            minimum=1.0,
+                            maximum=2.2,
+                            value=1.35,
+                            step=0.05,
+                            label="Зум веб-камеры",
+                            info="Больше — плотнее рамка вокруг лица"
+                        )
+                        webcam_face_center = gr.Checkbox(
+                            value=False,
+                            label="Автоцентр вебки по лицу",
+                            info=("YuNet-детектор OpenCV сам наводит рамку на стримера" if face_ok
+                                  else "OpenCV не найден — автоцентр недоступен")
+                        )
+                    with gr.Row():
+                        webcam_offset_x = gr.Slider(
+                            minimum=0,
+                            maximum=100,
+                            value=0,
+                            step=1,
+                            label="Смещение вебки по X (%)",
+                            info="0 — вплотную к краю кадра, 100 — к центру"
+                        )
+                        webcam_offset_y = gr.Slider(
+                            minimum=0,
+                            maximum=100,
+                            value=0,
+                            step=1,
+                            label="Смещение вебки по Y (%)",
+                            info="0 — к верхней кромке зоны, 100 — к нижней"
+                        )
+                    with gr.Row():
+                        preview_seconds = gr.Number(
+                            value=0,
+                            precision=1,
+                            label="Секунда кадра (0 = 25 % ролика)",
+                            info="Точка, по которой проверяется рамка",
+                            scale=2
+                        )
+                        preview_btn = gr.Button("👁 Проверить кадр", size="sm", scale=1)
+                    preview_image = gr.Image(
+                        label="Предпросмотр рамки вебки",
+                        interactive=False,
+                        height=260
+                    )
+                    preview_status = gr.Markdown("", elem_classes=["preset-status"])
+
+                with gr.Tab("💬 Субтитры и нарезка"):
+                    with gr.Row():
+                        subtitle_style = gr.Dropdown(
+                            choices=list(SUBTITLE_PRESETS.keys()),
+                            value=DEFAULT_SUBTITLE_STYLE,
+                            label="Стиль субтитров",
+                            info="Акцентное слово подсвечивается и «подпрыгивает»"
+                        )
+                        subtitle_font_size = gr.Slider(
+                            minimum=40,
+                            maximum=110,
+                            value=68,
+                            step=2,
+                            label="Размер шрифта субтитров",
+                            info="Пиксели при ширине 1080"
+                        )
+                    with gr.Row():
+                        margin_v = gr.Number(
+                            value=420,
+                            label="Отступ субтитров снизу MarginV (px)",
+                            info="Оставляет чистое место под баннеры"
+                        )
+                        whisper_language = gr.Dropdown(
+                            choices=list(WHISPER_LANGUAGE_CHOICES.keys()),
+                            value=DEFAULT_WHISPER_LANGUAGE,
+                            label="Язык распознавания Whisper",
+                            info=("ru — русская речь, автоопределение — игры и микс языков, "
+                                  "en — английская речь")
+                        )
+                    with gr.Row():
+                        target_length = gr.Slider(
+                            minimum=20,
+                            maximum=60,
+                            value=40,
+                            step=5,
+                            label="Желаемая длина клипа (сек)",
+                            info="Длина нарезанных отрезков"
+                        )
+                        juicy_threshold = gr.Slider(
+                            minimum=50,
+                            maximum=95,
+                            value=75,
+                            step=1,
+                            label="Порог сочности (Score min threshold)",
+                            info="Забирает все моменты выше этого балла"
+                        )
+                    max_clips = gr.Number(
+                        value=0,
+                        precision=0,
+                        label="Максимум клипов (0 = без ограничений)",
+                        info="Лимит количества клипов"
+                    )
+                    with gr.Row():
+                        range_start_input = gr.Textbox(
+                            value="",
+                            label="Начало интервала (сек или MM:SS)",
+                            placeholder="0 или 01:20",
+                            info="Необязательно"
+                        )
+                        range_end_input = gr.Textbox(
+                            value="",
+                            label="Конец интервала (сек или MM:SS)",
+                            placeholder="600 или 15:00",
+                            info="Необязательно"
+                        )
+
+                with gr.Tab("🤖 Нейросеть (LLM)"):
+                    llm_provider = gr.Dropdown(
+                        choices=list(LLM_PROVIDERS.keys()),
+                        value=DEFAULT_LLM_PROVIDER,
+                        label="Провайдер LLM",
+                        info="Groq / Cerebras / OpenRouter — облако, Ollama — локально и без лимитов"
+                    )
+                    with gr.Row():
+                        llm_model = gr.Textbox(
+                            value=LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["model"],
+                            label="Модель",
+                            info="Любой id модели у выбранного провайдера"
+                        )
+                        llm_key_input = gr.Textbox(
+                            value=os.environ.get(LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["key_env"], ""),
+                            type="password",
+                            label="API Key провайдера",
+                            info="Для Ollama не нужен; можно задать в .env (GROQ_API_KEY и т.п.)"
+                        )
+                    llm_base_url = gr.Textbox(
+                        value=LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["base_url"],
+                        label="Base URL (OpenAI-совместимый)",
+                        info="Подставляется автоматически при смене провайдера"
+                    )
+                    use_llm = gr.Checkbox(
+                        value=bool(llm_api_key(DEFAULT_LLM_PROVIDER)),
+                        label="Умный LLM-отбор моментов",
+                        info="Один запрос на ролик: отсев рекламы, оценка хука, заголовки клипов"
+                    )
+                    llm_provider.change(
+                        fn=llm_provider_fields,
+                        inputs=[llm_provider],
+                        outputs=[llm_model, llm_base_url, llm_key_input]
+                    )
 
             with gr.Row():
                 cut_btn = gr.Button("⚡ Нарезать клипы", variant="primary", elem_classes=["accent-btn"])
@@ -4081,6 +4188,9 @@ with gr.Blocks(title="Opus Clip Local — Автоматическая наре�
             clips_feed = gr.HTML(
                 value='<div style="color: #94a3b8; text-align: center; padding: 40px;">Загрузите видео и нажмите «Нарезать клипы»</div>'
             )
+            with gr.Row():
+                open_folder_btn = gr.Button("📂 Открыть папку output", size="sm")
+            folder_status = gr.Markdown("", elem_classes=["preset-status"])
             file_output = gr.Files(label="Файлы для скачивания", visible=True)
 
     cut_event = cut_btn.click(
@@ -4105,9 +4215,7 @@ with gr.Blocks(title="Opus Clip Local — Автоматическая наре�
             webcam_face_center,
             subtitle_style,
             subtitle_font_size,
-            show_hook_title,
             whisper_language,
-            jump_cuts,
             use_llm,
             llm_provider,
             llm_model,
@@ -4124,6 +4232,104 @@ with gr.Blocks(title="Opus Clip Local — Автоматическая наре�
         cancels=[cut_event]
     )
 
+    preset_save_btn.click(
+        fn=ui_save_preset,
+        inputs=[
+            preset_name_input,
+            clip_format,
+            crop_offset,
+            layout_mode,
+            webcam_pos,
+            webcam_height_pct,
+            webcam_zoom,
+            webcam_face_center,
+            webcam_offset_x,
+            webcam_offset_y,
+            subtitle_style,
+            subtitle_font_size,
+            margin_v
+        ],
+        outputs=[preset_dropdown, preset_status]
+    )
+
+    preset_delete_btn.click(
+        fn=ui_delete_preset,
+        inputs=[preset_dropdown],
+        outputs=[preset_dropdown, preset_status]
+    )
+
+    preset_dropdown.change(
+        fn=ui_apply_preset,
+        inputs=[preset_dropdown],
+        outputs=[
+            clip_format,
+            crop_offset,
+            layout_mode,
+            webcam_pos,
+            webcam_height_pct,
+            webcam_zoom,
+            webcam_face_center,
+            webcam_offset_x,
+            webcam_offset_y,
+            subtitle_style,
+            subtitle_font_size,
+            margin_v,
+            preset_status
+        ]
+    )
+
+    preview_btn.click(
+        fn=preview_webcam_crop,
+        inputs=[
+            video_input,
+            local_path_input,
+            clip_format,
+            webcam_pos,
+            webcam_height_pct,
+            webcam_zoom,
+            webcam_offset_x,
+            webcam_offset_y,
+            webcam_face_center,
+            preview_seconds
+        ],
+        outputs=[preview_image, preview_status]
+    )
+
+    open_folder_btn.click(
+        fn=open_output_folder,
+        inputs=[],
+        outputs=[folder_status]
+    )
+
+
+DEFAULT_SERVER_PORT = 7860
+
+
+def preferred_server_port():
+    """Port from GRADIO_SERVER_PORT, else the project default; junk values fall back."""
+    try:
+        port = int((os.environ.get("GRADIO_SERVER_PORT") or "").strip())
+    except (TypeError, ValueError):
+        return DEFAULT_SERVER_PORT
+    return port if 0 < port <= 65535 else DEFAULT_SERVER_PORT
+
+
+def first_free_port(start, attempts=20):
+    """Windows reserves port ranges (Hyper-V, WSL, Docker), so 7860 can be unbindable while idle.
+
+    The probe binds the socket itself, which is what actually fails on a reserved range.
+    """
+    for candidate in range(start, start + attempts):
+        if candidate > 65535:
+            break
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(("127.0.0.1", candidate))
+            except OSError:
+                continue
+            return candidate
+    return start
+
 
 def build_launch_kwargs(output_directory):
     """launch() arguments: local-only server, no file-size cap, no autoreload.
@@ -4135,7 +4341,7 @@ def build_launch_kwargs(output_directory):
     """
     kwargs = {
         "server_name": "127.0.0.1",
-        "server_port": 7860,
+        "server_port": preferred_server_port(),
         "share": False,
         "allowed_paths": [output_directory],
     }
@@ -4166,5 +4372,7 @@ if __name__ == "__main__":
 
     # One job at a time: two parallel renders on a long stream fight for the CPU and
     # memory, which is exactly when the page starts timing out.
-    demo.queue(default_concurrency_limit=1, status_update_rate="auto").launch(
-        **build_launch_kwargs(output_directory))
+    launch_kwargs = build_launch_kwargs(output_directory)
+    launch_kwargs["server_port"] = first_free_port(launch_kwargs["server_port"])
+    print(f"BurmaldaCutter: http://127.0.0.1:{launch_kwargs['server_port']}")
+    demo.queue(default_concurrency_limit=1, status_update_rate="auto").launch(**launch_kwargs)

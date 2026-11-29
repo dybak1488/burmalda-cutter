@@ -119,28 +119,26 @@ class LlmCacheKeyTests(unittest.TestCase):
         model, provider = "test-model", "https://example.invalid/v1"
         path = app._llm_cache_path(model, text, provider)
         try:
-            verdict = {"score": 42, "is_ad": False, "title": "Привет",
-                       "trim_start_offset": 1.5, "trim_end_offset": 0.5}
+            verdict = {"score": 42, "is_ad": False, "title": "Привет"}
             app.save_llm_verdict(model, text, verdict, provider=provider)
             self.assertEqual(app.load_llm_verdict(model, text, provider), verdict)
         finally:
             if os.path.isfile(path):
                 os.remove(path)
 
-    def test_verdict_saved_before_trim_offsets_still_loads(self):
-        """Кеш, записанный до появления trim_*, читается с нулевыми подрезками."""
+    def test_verdict_with_legacy_trim_keys_still_loads(self):
+        """Старый кеш с полями trim_* читается: лишние ключи отбрасываются."""
         text = "старый вердикт %s" % uuid.uuid4().hex
         model, provider = "test-model", "https://example.invalid/v1"
         path = app._llm_cache_path(model, text, provider)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         try:
             with open(path, "w", encoding="utf-8") as handle:
-                json.dump({"version": app.LLM_CACHE_VERSION, "score": 55,
-                           "is_ad": False, "title": "Старый"}, handle)
+                json.dump({"version": app.LLM_CACHE_VERSION, "score": 55, "is_ad": False,
+                           "title": "Старый", "trim_start_offset": 3.0,
+                           "trim_end_offset": 1.0}, handle)
             loaded = app.load_llm_verdict(model, text, provider)
-            self.assertEqual(loaded["score"], 55)
-            self.assertEqual(loaded["trim_start_offset"], 0.0)
-            self.assertEqual(loaded["trim_end_offset"], 0.0)
+            self.assertEqual(loaded, {"score": 55, "is_ad": False, "title": "Старый"})
         finally:
             if os.path.isfile(path):
                 os.remove(path)
