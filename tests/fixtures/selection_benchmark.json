@@ -1,0 +1,62 @@
+{
+  "kind": "synthetic-regression-not-real-stream-quality",
+  "top_k": 1,
+  "threshold": 75,
+  "cases": [
+    {
+      "id": "podcast-fast-filler-vs-complete-explanation",
+      "profile": "podcast",
+      "duration": 200,
+      "speech": [
+        {"start": 20, "end": 60, "count": 260, "first": "никто что как-нибудь", "body": "пересказ", "last": "потому"},
+        {"start": 120, "end": 160, "count": 65, "first": "почему секрет ошибка", "body": "конкретное объяснение", "last": "ясный вывод."}
+      ],
+      "windows": [
+        {"start": 20, "end": 60, "relevant": false},
+        {"start": 120, "end": 160, "relevant": true}
+      ]
+    },
+    {
+      "id": "podcast-camera-motion-is-not-insight",
+      "profile": "podcast",
+      "duration": 200,
+      "motion_events": [[40, 6]],
+      "speech": [
+        {"start": 120, "end": 160, "count": 65, "first": "почему секрет ошибка", "body": "объяснение", "last": "вывод."}
+      ],
+      "windows": [
+        {"start": 20, "end": 60, "relevant": false},
+        {"start": 120, "end": 160, "relevant": true}
+      ]
+    },
+    {
+      "id": "game-regular-background-vs-isolated-reaction",
+      "profile": "game",
+      "duration": 240,
+      "rms_periodic": {"start": 2, "end": 100, "step": 2, "value": 6},
+      "rms_events": [[180, 6]],
+      "motion_events": [[180, 4]],
+      "windows": [
+        {"start": 20, "end": 60, "relevant": false},
+        {"start": 160, "end": 200, "relevant": true}
+      ]
+    },
+    {
+      "id": "game-quiet-late-event-after-loud-block",
+      "profile": "game",
+      "duration": 600,
+      "rms_spans": [[0, 200, 10]],
+      "rms_events": [[400, 5]],
+      "windows": [
+        {"start": 60, "end": 100, "relevant": false},
+        {"start": 380, "end": 420, "relevant": true}
+      ]
+    },
+    {
+      "id": "flat-background-is-not-a-highlight",
+      "profile": "game",
+      "duration": 160,
+      "windows": [{"start": 40, "end": 80, "relevant": false}]
+    }
+  ]
+}

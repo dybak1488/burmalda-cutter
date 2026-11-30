@@ -1,0 +1,76 @@
+"""CPU-only candidate features prepared once per analysis; scores are heuristics, not probabilities."""
+
+from bisect import bisect_left
+import re
+
+import numpy as np
+
+from moments.audio_events import rms_event_features
+
+PROFILES = {
+    "game": dict(label="CS2 / игровой стрим", motion=.4, speech=.95,
+                 instruction="Важны необычное событие и реакция; обычная стрельба не хайлайт."),
+    "talk": dict(label="Разговорный стрим", motion=.1, speech=.98,
+                 instruction="Важны юмор, эмоция, история с развязкой и понятный контекст."),
+    "podcast": dict(label="Подкаст", motion=0., speech=1.,
+                    instruction="Важны законченная мысль, конкретный вывод и понятность без контекста; движение не критерий."),
+}
+DEFAULT_PROFILE = "game"
+HOOK_TOKENS = frozenset("как почему зачем секрет ошибка правда никогда главное смотри важно невероятно лайфхак факт проблема причина хитрость смысл запомни".split())
+
+
+class CandidateScorer:
+    def __init__(self, words, rms, motion, time_offset=0., profile=DEFAULT_PROFILE):
+        self.words = sorted(words or [], key=lambda word: word["start"])
+        self.starts = [word["start"] for word in self.words]
+        self.offset = float(time_offset)
+        self.profile = profile if profile in PROFILES else DEFAULT_PROFILE
+        self.sound = rms_event_features(rms)
+        self.motion = rms_event_features(motion)
+
+    def clip_words(self, start, end):
+        return self.words[bisect_left(self.starts, start):bisect_left(self.starts, end)]
+
+    def _window(self, curve, start, end):
+        first = max(0, int(np.floor(start - self.offset)))
+        last = min(len(curve), int(np.ceil(end - self.offset)))
+        return curve[first:last] if last > first else np.zeros(0)
+
+    def features(self, start, end):
+        duration = max(.001, end - start)
+        words = self.clip_words(start, end)
+        hook = self.clip_words(start, min(end, start + 3.))
+        tokens = set(re.findall(r"[\w]+", " ".join(w["word"].lower() for w in hook)))
+        text = " ".join(w["word"] for w in words)
+        hook_strength = min(1., len(tokens & HOOK_TOKENS) * .35
+                            + (.2 if "?" in " ".join(w["word"] for w in hook) else 0.))
+        # Fast speech stops helping above conversational pace; it is not evidence of insight.
+        pace = len(words) / duration
+        pacing = min(1., pace / 1.5) * (1. if pace <= 4.5 else max(.5, 4.5 / pace))
+        completion = 1. if text.rstrip().endswith((".", "!", "?", "…")) else 0.
+        audio = self._window(self.sound["novelty"], start, end)
+        movement = self._window(self.motion["novelty"], start, end)
+        rhythm = self._window(self.sound["rhythmic"], start, end)
+        sound_peak = float(np.max(audio)) if audio.size else 0.
+        motion_peak = float(np.max(movement)) if movement.size else 0.
+        rhythmic = float(np.mean(rhythm)) if rhythm.size else 0.
+        sound_peak *= 1. - .75 * rhythmic
+        motion_weight = PROFILES[self.profile]["motion"]
+        # Single-modality novelty remains useful; agreement supplies corroboration.
+        visual = motion_peak * min(1., motion_weight / .4)
+        dynamics = min(100., 90. * max(sound_peak, visual) + 10. * min(sound_peak, visual))
+        speech_score = (25. + 30. * hook_strength + 20. * pacing + 20. * completion) if words else 0.
+        coverage = min(1., len(words) / max(1., duration * .8))
+        speech_weight = PROFILES[self.profile]["speech"] * coverage
+        # A stray Whisper word must not switch the whole scoring formula.
+        score = dynamics * (1. - speech_weight) + speech_score * speech_weight
+        if self.profile == "podcast" and not words:
+            score *= .55
+        return dict(score=int(round(np.clip(score, 0., 100.))),
+                    hook=round(hook_strength, 3), pacing=round(pacing, 3),
+                    completion=completion, speech_coverage=round(coverage, 3),
+                    sound_peak=round(sound_peak, 3), motion_peak=round(motion_peak, 3),
+                    rhythmic=round(rhythmic, 3), profile=self.profile)
+
+    def score(self, start, end):
+        return self.features(start, end)["score"]

@@ -25,7 +25,7 @@ from datetime import datetime
 
 import numpy as np
 import scipy.io.wavfile as wavfile
-from scipy.ndimage import uniform_filter1d
+from scipy.ndimage import uniform_filter1d, median_filter
 from scipy.signal import find_peaks
 
 SCHEMA = 2
@@ -564,6 +564,37 @@ def _band_event(signals: dict, position: float, distance: float):
     }
 
 
+def rms_event_features(values, window=61):
+    """Cheap 1 Hz novelty, not a sound classifier. No FFT or extra media pass.
+
+    A rolling median ignores isolated shots; a local MAD rejects ordinary noisy action.
+    Regular attacks are marked as rhythmic, never labelled as music with certainty.
+    """
+    values = np.nan_to_num(np.asarray(values, dtype=np.float32).ravel(),
+                           nan=0., posinf=0., neginf=0.)
+    values = np.maximum(values, 0.)
+    if not values.size:
+        return dict(ratio=values, novelty=values, attack=values, rhythmic=values)
+    window = max(3, min(int(window) | 1, (len(values) // 2) * 2 + 1))
+    baseline = median_filter(values, size=window, mode="nearest")
+    deviation = median_filter(np.abs(values - baseline), size=window, mode="nearest")
+    floor = max(1e-6, float(np.max(values)) * 1e-4)
+    scale = np.maximum(baseline + 2. * deviation, floor)
+    ratio = np.clip(values / scale, 0., 12.)
+    novelty = np.clip((ratio - 1.) / 3., 0., 1.)
+    attack = np.clip(np.diff(values, prepend=values[0]) / scale / 3., 0., 1.)
+    rhythmic = np.zeros(len(values), dtype=np.float32)
+    peaks, _ = find_peaks(attack, height=.15, distance=1)
+    # A bounded local list reuses the same rhythm test as event clustering.
+    for index in range(5, len(peaks)):
+        recent = peaks[index - 5:index + 1]
+        gap = max(1., float(np.median(np.diff(recent))))
+        cluster = [{"t0": float(t) / gap} for t in recent]
+        if gap <= 10. and _rhythm(cluster) >= PERIODIC_CLUSTER:
+            rhythmic[recent[0]:recent[-1] + 1] = 1.
+    return dict(ratio=ratio, novelty=novelty, attack=attack, rhythmic=rhythmic)
+
+
 def _detect_music_like(signals: dict):
     """ЭВРИСТИКА, не классификация: регулярность онсетов.
 
@@ -577,8 +608,12 @@ def _detect_music_like(signals: dict):
     events = []
     inside = False
     start_t = None
+    right = 0
     for index in range(len(times)):
-        window_times = [t for t in times[index:] if t - times[index] <= window]
+        right = max(right, index)
+        while right < len(times) and times[right] - times[index] <= window:
+            right += 1
+        window_times = times[index:right]
         if len(window_times) >= MUSIC_MIN_ONSETS:
             diffs = np.diff(window_times)
             cv = float(np.std(diffs) / max(np.mean(diffs), 1e-6)) if diffs.size else 1.0
