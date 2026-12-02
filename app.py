@@ -643,7 +643,7 @@ def cleanup_old_files(folder: str, max_age_hours: float = UPLOAD_MAX_AGE_HOURS) 
 LLM_PROVIDERS = {
     "Groq — llama-3.3-70b (бесплатно)": {
         "base_url": "https://api.groq.com/openai/v1/chat/completions",
-        "model": "llama-3.3-70b-versatile",
+        "model": "openai/gpt-oss-120b",
         "key_env": "GROQ_API_KEY",
         "site": "https://groq.com",
     },
@@ -676,8 +676,14 @@ DEFAULT_LLM_PROVIDER = "Groq — llama-3.3-70b (бесплатно)"
 # One request must fit a local 8B model, including the cold load of the weights on the
 # very first call; cloud models answer far below this ceiling anyway
 LLM_TIMEOUT_SECONDS = 90
-# Total time the LLM stage may spend: cloud answers fast, a local model needs minutes
+# Total time the LLM stage may spend; the cloud budget also has to cover the TPM pauses
 LLM_CLOUD_BUDGET_SECONDS = 60
+LLM_GROQ_BUDGET_SECONDS = 240
+# Groq's free tier counts tokens per minute: back-to-back batches of a long shortlist hit
+# HTTP 429, so batches are spaced out and a 429 waits for the window to roll over
+LLM_TPM_PAUSE_SECONDS = 22
+LLM_RATE_LIMIT_WAIT_SECONDS = 18
+LLM_TPM_LIMITED_HOSTS = ("groq.com",)
 LLM_LOCAL_BUDGET_SECONDS = 300
 LLM_MAX_CANDIDATES = 48
 # shortlist is stratified over 10-minute buckets: a 3-hour stream must not spend all
@@ -717,7 +723,7 @@ LLM_AD_SCAN_SECONDS = 15.0
 # how many seconds of speech to show the model before and after the fragment
 LLM_CONTEXT_SECONDS = 20.0
 # one request per run; split only when the prompt would blow past a free-tier token limit
-LLM_MAX_PROMPT_CHARS = 24000
+LLM_MAX_PROMPT_CHARS = 9000
 LLM_CACHE_SUBDIR = os.path.join(CACHE_DIR, "llm")
 
 LLM_SYSTEM_PROMPT = """Ты — редактор вирусных клипов для TikTok, Reels и Shorts и модератор рекламы.
@@ -801,9 +807,22 @@ def llm_provider_fields(provider_name):
     return preset["model"], preset["base_url"], (os.environ.get(preset["key_env"]) or "")
 
 
+def _endpoint_host(url: str) -> str:
+    """Lower-case hostname of an endpoint URL, or "" when it cannot be parsed."""
+    try:
+        return (urllib.parse.urlsplit(str(url or "").strip()).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _endpoint_matches(url: str, domains) -> bool:
+    """True when the host is one of the domains or a subdomain of one (api.groq.com)."""
+    host = _endpoint_host(url)
+    return bool(host) and any(host == d or host.endswith("." + d) for d in domains)
+
+
 def _is_local_endpoint(url: str) -> bool:
-    lowered = (url or "").lower()
-    return "localhost" in lowered or "127.0.0.1" in lowered or "0.0.0.0" in lowered
+    return _endpoint_host(url) in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
 
 
 def _format_mmss(seconds: float) -> str:
@@ -994,7 +1013,7 @@ def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
     }
     if local:
         body["options"] = {"num_ctx": LLM_LOCAL_NUM_CTX, "num_predict": LLM_LOCAL_NUM_PREDICT}
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}
     if api_key:
         headers["Authorization"] = "Bearer " + api_key
 
@@ -1040,7 +1059,14 @@ def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
                     and "response_format" in short_detail.lower()):
                 body.pop("response_format", None)
                 continue
-            if error.code in (429, 500, 502, 503, 504) and attempt < 2:
+            if error.code == 429 and attempt < 2:
+                # wait for the per-minute window, but never past Stop or the stage budget
+                for _ in range(LLM_RATE_LIMIT_WAIT_SECONDS):
+                    if STOP_EVENT.is_set() or _expired(2.0):
+                        break
+                    time.sleep(1.0)
+                continue
+            if error.code in (500, 502, 503, 504) and attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             _note("HTTP %d: %s" % (error.code, short_detail or "без описания"))
@@ -1259,6 +1285,8 @@ def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
     base_url = (settings.get("base_url") or "").strip()
     api_key = (settings.get("api_key") or "").strip()
     local = bool(settings.get("local")) or _is_local_endpoint(base_url)
+    # only providers with a tokens-per-minute ceiling pay for the pause between batches
+    tpm_limited = not local and _endpoint_matches(base_url, LLM_TPM_LIMITED_HOSTS)
     summary = {"ok": False, "evaluated": 0, "from_cache": 0, "requested": 0, "ads": 0,
                "prefiltered": 0, "skipped": 0, "invalid": 0, "error": "",
                "label": settings.get("label", "")}
@@ -1307,7 +1335,8 @@ def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
     # unique candidate indices (not attempts) that ever got an unusable answer
     invalid_candidates = set()
 
-    budget = LLM_LOCAL_BUDGET_SECONDS if local else LLM_CLOUD_BUDGET_SECONDS
+    budget = (LLM_LOCAL_BUDGET_SECONDS if local else
+              LLM_GROQ_BUDGET_SECONDS if tpm_limited else LLM_CLOUD_BUDGET_SECONDS)
     deadline = time.time() + max(1.0, float(budget))
     total_candidates = len(pending)
 
@@ -1341,6 +1370,16 @@ def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
         else:
             groups = _chunk_candidates(entries)
         for position, group in enumerate(groups):
+            if position > 0 and tpm_limited:
+                for waited in range(LLM_TPM_PAUSE_SECONDS):
+                    if out_of_budget():
+                        break
+                    report("пауза %d с (лимит TPM), оценено %d/%d, осталось %.0f с"
+                           % (LLM_TPM_PAUSE_SECONDS - waited,
+                              summary["evaluated"] + summary["from_cache"],
+                              total_candidates + summary["from_cache"],
+                              max(0.0, deadline - time.time())))
+                    time.sleep(1.0)
             if out_of_budget():
                 summary["stopped"] = stop_requested()
                 if time_is_up(2.0):
@@ -4150,7 +4189,8 @@ def process_video(
             print("[llm] " + llm_status)
 
         if use_llm and (api_key or local_endpoint):
-            llm_budget = (LLM_LOCAL_BUDGET_SECONDS if local_endpoint
+            llm_budget = (LLM_LOCAL_BUDGET_SECONDS if local_endpoint else
+                          LLM_GROQ_BUDGET_SECONDS if _endpoint_matches(base_url, LLM_TPM_LIMITED_HOSTS)
                           else LLM_CLOUD_BUDGET_SECONDS)
             yield emit_step(3, "🤖", "LLM-отбор лучших моментов (%s)" % llm_label,
                             "Кандидатов: %d, бюджет этапа %d с. Модель оценивает вирусность, "
