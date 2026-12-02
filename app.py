@@ -4841,7 +4841,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
 
     profile_event = cut_btn.click(
         fn=prepare_content_profile,
-        inputs=[content_profile], outputs=[], queue=False
+        inputs=[content_profile], outputs=[], queue=True  # stop_btn cancels it: Gradio 6 refuses queue=False here
     )
     cut_event = profile_event.success(
         fn=process_video,
