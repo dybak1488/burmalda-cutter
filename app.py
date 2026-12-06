@@ -22,7 +22,7 @@ import urllib.request
 import numpy as np
 from bisect import bisect_left, bisect_right
 from moments.scoring import CandidateScorer, PROFILES, DEFAULT_PROFILE
-from moments import output_history, editing
+from moments import output_history, editing, downloader
 from moments.subtitle_dictionary import parse_dictionary, corrected_words, prompt_with_dictionary, EXAMPLE_DICTIONARY
 import scipy.io.wavfile as wavfile
 from datetime import datetime
@@ -42,6 +42,8 @@ os.environ["GRADIO_TEMP_DIR"] = GRADIO_TEMP_DIR
 # settings never has to redo Whisper / RMS / motion analysis.
 CACHE_DIR = os.path.join(CURRENT_DIR, ".cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
+# VODs fetched by the URL downloader live here; the path is filled into the source field.
+DOWNLOADS_DIR = os.path.join(CURRENT_DIR, "downloads")
 # Bump when the stored analysis schema or the analysis pipeline changes: stale entries are
 # then ignored instead of being mixed with fresh results.
 CACHE_VERSION = 2
@@ -5017,6 +5019,41 @@ def make_clips_feed():
     return gr.HTML(value="", elem_id="live-clips", **kwargs)
 
 
+def download_from_url(url, quality):
+    """Fetch a VOD into downloads/ and put its path into the source field.
+
+    Registers a run so the Stop button (and the shared run lock) also covers
+    the download; a second job is refused while either one is active.
+    """
+    global _ACTIVE_RUN
+    run = ProcessingRun()
+    with _RUN_LOCK:
+        if _ACTIVE_RUN is not None:
+            return gr.update(), "⏳ Идёт обработка. Дождитесь окончания или остановите её.", None
+        _ACTIVE_RUN = run
+    token = _RUN_CONTEXT.set(run)
+    try:
+        path = downloader.download_media(
+            url, DOWNLOADS_DIR, quality=quality, ffmpeg_bin=FFMPEG_BIN,
+            stop_event=run.cancelled
+        )
+    except downloader.DownloadCancelled:
+        return gr.update(), "🛑 Загрузка отменена.", None
+    except Exception as error:
+        return gr.update(), "⚠️ " + str(error), None
+    finally:
+        _RUN_CONTEXT.reset(token)
+        run.finish()
+    try:
+        size_mb = os.path.getsize(path) / (1024 * 1024)
+    except OSError:
+        size_mb = 0.0
+    return (path,
+            "✅ Скачано: **%s** (%.1f МБ). Путь подставлен в поле источника." %
+            (os.path.basename(path), size_mb),
+            None)
+
+
 CUSTOM_CSS = """
 :root {
     --bc-bg: #090d16;
@@ -5581,6 +5618,24 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                 info="Для больших файлов надёжнее и быстрее: без копирования через браузер и без блокировок в Temp"
             )
 
+            with gr.Group(elem_classes=["sub-card", "url-card"]):
+                gr.Markdown("🔗 Загрузка по ссылке", elem_classes=["panel-title"])
+                url_input = gr.Textbox(
+                    label="Или ссылка на видео / VOD стрима (YouTube, Twitch, Kick)",
+                    placeholder="https://www.youtube.com/watch?v=...",
+                    info="yt-dlp скачает ролик в папку downloads и подставит путь ниже"
+                )
+                with gr.Row():
+                    url_quality = gr.Dropdown(
+                        choices=["1080p", "720p"],
+                        value="1080p",
+                        filterable=False,
+                        scale=1,
+                        label="Качество"
+                    )
+                    url_download_btn = gr.Button("⬇️ Скачать", size="sm", scale=1)
+                url_status = gr.Markdown("", elem_classes=["preset-status"])
+
             # Presets sit above the tabs: switching a whole set is a one-click action,
             # while every individual knob stays visible inside its own tab.
             with gr.Group(elem_classes=["preset-panel"]):
@@ -5960,12 +6015,19 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
         button.click(fn=history_shift_handler(edge, delta), outputs=[history_edit_status])
     rerender_event = history_rerender.click(fn=rerender_history_clip, inputs=render_settings,
                                             outputs=[pipeline_payload, file_output])
+    download_event = url_download_btn.click(
+        fn=download_from_url,
+        inputs=[url_input, url_quality],
+        outputs=[local_path_input, url_status, preview_state],
+        queue=True
+    )
 
     stop_btn.click(
         fn=stop_processing,
         inputs=[],
         outputs=[],
-        cancels=[profile_event, workflow_event, cut_event, review_event, rerender_event],
+        cancels=[profile_event, workflow_event, cut_event, review_event, rerender_event,
+                 download_event],
         queue=True
     )
 
