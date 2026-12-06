@@ -4287,18 +4287,21 @@ def render_step_status(step, total, icon, title, detail="", percent=None):
 
     detail_html = ""
     if detail:
-        detail_html = ('<div style="color:#94a3b8; font-size:13px; line-height:1.45; '
-                       'margin-top:4px;">%s</div>' % html.escape(str(detail)))
-    bar_html = (
-        '<div style="height:4px; background:#1e293b; border-radius:2px; margin-top:10px;">'
-        '<div style="height:4px; width:%.1f%%; background:linear-gradient(90deg,#22c55e,#6366f1);'
-        ' border-radius:2px;"></div></div>' % percent
+        detail_html = '<div class="bc-step-detail">%s</div>' % html.escape(str(detail))
+    dots_html = "".join(
+        '<span class="bc-step-dot%s"></span>' % (" bc-step-dot-on" if number <= step else "")
+        for number in range(1, total + 1)
     )
     return (
-        '<div style="background:#0f172a; border:1px solid #334155; border-left:4px solid #22c55e;'
-        ' border-radius:10px; padding:14px 18px; color:#e2e8f0; font-size:15px; line-height:1.4;">'
-        '<div style="font-weight:600;">%s Шаг %d/%d: %s</div>%s%s</div>'
-        % (icon, step, total, html.escape(str(title)), detail_html, bar_html)
+        '<div class="bc-step" data-step="%d">'
+        '<div class="bc-step-head">'
+        '<span class="bc-step-icon">%s</span>'
+        '<span class="bc-step-title"><span class="bc-step-counter">Шаг %d/%d</span> %s</span>'
+        '</div>%s'
+        '<div class="bc-step-track"><div class="bc-step-fill" style="width:%.1f%%"></div></div>'
+        '<div class="bc-step-dots">%s</div>'
+        '</div>'
+        % (step, icon, step, total, html.escape(str(title)), detail_html, percent, dots_html)
     )
 
 
@@ -4939,6 +4942,19 @@ def _clip_file_url(path):
     return base + urllib.parse.quote(os.path.abspath(path).replace("\\", "/"), safe="/:")
 
 
+def _clip_score_band(score):
+    """Green for strong clips, indigo for solid ones, slate for legacy/unknown scores."""
+    try:
+        value = float(score)
+    except (TypeError, ValueError):
+        return "bc-score-low"
+    if value >= 80:
+        return "bc-score-high"
+    if value >= 60:
+        return "bc-score-mid"
+    return "bc-score-low"
+
+
 def create_clips_feed_html(clips, clip_format: str = "9:16", status: str = ""):
     """Generates HTML snippet for displaying video cards with ratings and download links."""
     cards_html = []
@@ -4961,26 +4977,31 @@ def create_clips_feed_html(clips, clip_format: str = "9:16", status: str = ""):
         filename = html.escape(os.path.basename(clip["path"]), quote=True)
         card_id = hashlib.sha1(os.path.abspath(clip["path"]).encode("utf-8")).hexdigest()[:16]
         clip_title = html.escape(str(clip.get("title") or "").strip())
-        label = "🎬 Клип #%s" % html.escape(str(clip["index"])) + (f" — {clip_title}" if clip_title else "") + " (%s sec)" % html.escape(str(clip["duration"]))
-        label = label + (" — %s" % html.escape(str(clip["mode"])) if clip.get("mode") else "")
+        clip_mode = html.escape(str(clip.get("mode") or "").strip())
+        score = html.escape(str(clip["score"]))
+        duration = html.escape(str(clip["duration"]))
+        title_html = '<span class="bc-clip-name">%s</span>' % clip_title if clip_title else ""
+        mode_html = '<span class="bc-clip-mode">%s</span>' % clip_mode if clip_mode else "<span></span>"
         cards_html.append(f"""
-        <div data-clip-id="{card_id}" style="background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; color: #f8fafc; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.3);">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-                <span style="font-weight: 700; font-size: 16px;">{label}</span>
-                <span style="background: linear-gradient(135deg, #6366f1, #a855f7); color: white; padding: 6px 14px; border-radius: 20px; font-weight: 800; font-size: 14px;">
-                    Score: {html.escape(str(clip['score']))}/100
-                </span>
+        <article class="bc-clip-card" data-clip-id="{card_id}">
+            <header class="bc-clip-head">
+                <div class="bc-clip-title">
+                    <span class="bc-clip-index">🎬 Клип #{html.escape(str(clip["index"]))}</span>
+                    {title_html}
+                </div>
+                <div class="bc-clip-meta">
+                    <span class="bc-duration-badge">⏱ {duration} сек</span>
+                    <span class="bc-score {_clip_score_band(clip['score'])}">Score {score}/100</span>
+                </div>
+            </header>
+            <div class="bc-video-shell">
+                <video src="{rel_path}" preload="none" controls style="{v_style} width: auto; border-radius: 12px;"></video>
             </div>
-            <div style="width: 100%; border-radius: 8px; overflow: hidden; background: #0f172a; display: flex; justify-content: center;">
-                <video src="{rel_path}" preload="none" controls style="{v_style} width: auto; border-radius: 8px;"></video>
-            </div>
-            <div style="margin-top: 12px; display: flex; justify-content: flex-end;">
-                <a href="{rel_path}" download="{filename}" 
-                   style="background: #2563eb; color: white; padding: 8px 16px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 14px; display: inline-flex; align-items: center; gap: 6px;">
-                    📥 Скачать MP4
-                </a>
-            </div>
-        </div>
+            <footer class="bc-clip-foot">
+                {mode_html}
+                <a class="bc-download" href="{rel_path}" download="{filename}">📥 Скачать MP4</a>
+            </footer>
+        </article>
         """)
     cards_html.append('</div>' + FEED_END)
     return "".join(cards_html)
@@ -4997,69 +5018,504 @@ def make_clips_feed():
 
 
 CUSTOM_CSS = """
+:root {
+    --bc-bg: #090d16;
+    --bc-panel: rgba(15, 23, 42, 0.85);
+    --bc-line: rgba(99, 102, 241, 0.25);
+    --bc-indigo: #6366f1;
+    --bc-cyan: #22d3ee;
+    --bc-text: #e2e8f0;
+    --bc-muted: #94a3b8;
+}
+
 body, .gradio-container {
-    background-color: #0f172a !important;
-    color: #f8fafc !important;
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    background:
+        radial-gradient(1200px 700px at 12% -10%, rgba(99, 102, 241, 0.16), transparent 60%),
+        radial-gradient(900px 600px at 92% 0%, rgba(34, 211, 238, 0.10), transparent 55%),
+        var(--bc-bg) !important;
+    background-attachment: fixed !important;
+    color: var(--bc-text) !important;
+    font-family: 'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }
-.accent-btn {
-    background: linear-gradient(135deg, #3b82f6 0%, #8b5cf6 100%) !important;
-    border: none !important;
-    color: white !important;
-    font-weight: 700 !important;
-    font-size: 18px !important;
+.gradio-container {
+    max-width: 1560px !important;
+    margin: 0 auto !important;
+    padding: 18px 20px 48px !important;
+    /* repaint Gradio's own surfaces, not only the page background */
+    --block-background-fill: rgba(15, 23, 42, 0.72);
+    --background-fill-primary: rgba(15, 23, 42, 0.9);
+    --background-fill-secondary: rgba(2, 6, 23, 0.7);
+    --border-color-primary: rgba(99, 102, 241, 0.25);
+    --border-color-accent: rgba(34, 211, 238, 0.45);
+    --body-text-color: #e2e8f0;
+    --body-text-color-subdued: #94a3b8;
+    --block-label-text-color: #94a3b8;
+    --block-info-text-color: #94a3b8;
+    --block-title-text-color: #e2e8f0;
+    --input-background-fill: rgba(2, 6, 23, 0.68);
+    --input-border-color: rgba(99, 102, 241, 0.22);
+    --button-secondary-background-fill: rgba(30, 41, 59, 0.8);
+    --button-secondary-text-color: #e2e8f0;
+    --button-secondary-border-color: rgba(99, 102, 241, 0.3);
+    --table-border-color: rgba(99, 102, 241, 0.2);
+    --checkbox-background-color-selected: #6366f1;
+    --slider-color: #6366f1;
+    --color-accent: #6366f1;
+    --color-accent-soft: rgba(99, 102, 241, 0.18);
+}
+.gradio-container .block, .gradio-container .form, .gradio-container .panel {
+    border-color: rgba(99, 102, 241, 0.2) !important;
+}
+.gradio-container .block {
+    background: transparent !important;
+}
+.gradio-container h1, .gradio-container h2, .gradio-container h3, .gradio-container h4 {
+    letter-spacing: -0.015em;
+}
+
+/* ---------- studio header ---------- */
+.studio-header {
+    position: relative;
+    overflow: hidden;
+    padding: 22px 26px !important;
+    margin-bottom: 14px !important;
+    border-radius: 22px !important;
+    border: 1px solid rgba(99, 102, 241, 0.35) !important;
+    background:
+        linear-gradient(120deg, rgba(49, 46, 129, 0.55), rgba(15, 23, 42, 0.92) 55%),
+        rgba(15, 23, 42, 0.85) !important;
+    backdrop-filter: blur(14px);
+    box-shadow: 0 24px 60px -32px rgba(2, 6, 23, 0.95), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.studio-header::after {
+    content: "";
+    position: absolute;
+    inset: auto -10% -70% 40%;
+    height: 220px;
+    background: radial-gradient(closest-side, rgba(34, 211, 238, 0.22), transparent 70%);
+    pointer-events: none;
+}
+.studio-header h1, .studio-header p, .studio-header .prose {
+    position: relative;
+    z-index: 1;
+    margin: 0 !important;
+}
+.studio-header h1 {
+    font-size: 30px !important;
+    font-weight: 900 !important;
+    letter-spacing: -0.02em !important;
+    background: linear-gradient(92deg, #ffffff 10%, #a5b4fc 55%, #67e8f9 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent !important;
+    -webkit-text-fill-color: transparent;
+}
+.studio-header p {
+    color: var(--bc-muted) !important;
+    font-size: 14px !important;
+    margin-top: 4px !important;
+}
+.studio-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
+}
+.studio-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #c7d2fe;
+    background: rgba(30, 41, 59, 0.75);
+    border: 1px solid rgba(99, 102, 241, 0.35);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* ---------- panels & fields ---------- */
+.sub-card {
+    padding: 14px 16px !important;
+    margin-bottom: 10px !important;
+    border-radius: 18px !important;
+    border: 1px solid var(--bc-line) !important;
+    background: var(--bc-panel) !important;
+    backdrop-filter: blur(12px);
+    box-shadow: 0 18px 42px -30px rgba(2, 6, 23, 0.95), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+.panel-title, .panel-title p {
+    margin: 0 0 6px 0 !important;
+    font-size: 13px !important;
+    font-weight: 800 !important;
+    letter-spacing: 0.06em !important;
+    text-transform: uppercase !important;
+    color: #a5b4fc !important;
+}
+.panel-title p { display: inline-flex; align-items: center; gap: 8px; }
+
+/* input fields: dark wells with a calm focus ring */
+.gradio-container input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+.gradio-container textarea {
+    background: rgba(2, 6, 23, 0.68) !important;
+    border: 1px solid rgba(99, 102, 241, 0.22) !important;
     border-radius: 10px !important;
-    padding: 12px 24px !important;
-    transition: transform 0.15s ease, box-shadow 0.15s ease !important;
+    color: var(--bc-text) !important;
+    transition: border-color 0.18s ease, box-shadow 0.18s ease !important;
 }
-.accent-btn:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 8px 20px -4px rgba(59, 130, 246, 0.5) !important;
+.gradio-container input:focus, .gradio-container textarea:focus {
+    border-color: rgba(34, 211, 238, 0.75) !important;
+    box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.14) !important;
+    outline: none !important;
 }
-.panel-box {
-    background: #1e293b !important;
-    border: 1px solid #334155 !important;
-    border-radius: 12px !important;
+.gradio-container label > span, .gradio-container .info {
+    color: var(--bc-muted) !important;
 }
-/* compact panels: the left column must fit a 900px-tall window without scrolling
-   through a wall of sliders */
+.gradio-container .info {
+    font-size: 11.5px !important;
+    line-height: 1.35 !important;
+}
+.gradio-container input[type="range"] { accent-color: var(--bc-indigo); }
+.gradio-container .wrap {
+    border-radius: 10px !important;
+}
+
+/* styled scrollbars */
+* {
+    scrollbar-width: thin;
+    scrollbar-color: #334155 transparent;
+}
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+    background: #334155;
+    border: 2px solid var(--bc-bg);
+    border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover { background: var(--bc-indigo); }
+
+/* ---------- tabs ---------- */
+.left-panel .tabs { margin-top: 6px; }
+.left-panel .tabs > .tab-nav, .gradio-container .tab-nav {
+    border-bottom: 1px solid rgba(99, 102, 241, 0.22) !important;
+    gap: 4px !important;
+}
+.left-panel .tab-item { padding: 8px 10px !important; }
+.left-panel .tab-item.selected, .left-panel .tab-nav button.selected,
+.gradio-container .tab-nav button.selected {
+    color: #c7d2fe !important;
+    border-color: var(--bc-cyan) !important;
+    box-shadow: inset 0 -2px 0 var(--bc-cyan) !important;
+}
+.left-panel label span { font-size: 12px !important; }
+
+/* presets: compact strip above the tabs */
 .preset-panel {
-    padding: 10px 12px !important;
-    margin-bottom: 8px !important;
-    background: #1e293b !important;
-    border: 1px solid #334155 !important;
-    border-radius: 12px !important;
+    padding: 12px 14px !important;
+    margin-bottom: 10px !important;
+    background: var(--bc-panel) !important;
+    border: 1px solid var(--bc-line) !important;
+    border-radius: 16px !important;
+    backdrop-filter: blur(12px);
 }
 .preset-status, .preset-status p {
     font-size: 12px !important;
     line-height: 1.35 !important;
     margin: 4px 0 0 0 !important;
-    color: #94a3b8 !important;
+    color: var(--bc-muted) !important;
     min-height: 0 !important;
 }
-.left-panel .tabs {
-    margin-top: 6px !important;
+
+/* ---------- action buttons ---------- */
+.action-row { gap: 10px !important; margin-top: 6px !important; align-items: stretch !important; }
+.action-row button { height: 54px !important; border-radius: 14px !important; }
+.accent-btn {
+    background: linear-gradient(120deg, #6366f1 0%, #8b5cf6 45%, #22d3ee 130%) !important;
+    background-size: 180% 180% !important;
+    border: 1px solid rgba(165, 180, 252, 0.35) !important;
+    color: #fff !important;
+    font-weight: 800 !important;
+    font-size: 17px !important;
+    letter-spacing: 0.01em !important;
+    transition: transform 0.16s ease, box-shadow 0.16s ease, background-position 0.35s ease !important;
+    box-shadow: 0 14px 34px -16px rgba(99, 102, 241, 0.85),
+                inset 0 1px 0 rgba(255, 255, 255, 0.22) !important;
 }
-.left-panel .tab-item {
-    padding: 8px 10px !important;
+.accent-btn:hover {
+    transform: translateY(-1px) !important;
+    background-position: 100% 50% !important;
+    box-shadow: 0 0 0 1px rgba(165, 180, 252, 0.4),
+                0 18px 46px -12px rgba(34, 211, 238, 0.55) !important;
+    animation: bc-pulse 1.8s ease-in-out infinite !important;
 }
-.left-panel label span {
-    font-size: 12px !important;
+@keyframes bc-pulse {
+    0%, 100% { box-shadow: 0 0 0 1px rgba(165, 180, 252, 0.35), 0 16px 40px -14px rgba(34, 211, 238, 0.45); }
+    50% { box-shadow: 0 0 22px 2px rgba(99, 102, 241, 0.45), 0 20px 50px -12px rgba(34, 211, 238, 0.6); }
 }
-.bc-card-list, .bc-live-cards { display:flex; flex-direction:column; gap:16px; }
-.bc-notice { padding:12px 16px; border:1px solid #334155; border-left:4px solid #6366f1;
-    border-radius:10px; background:#1e293b; color:#e2e8f0; line-height:1.45; }
-#pipeline-status { position:sticky; top:8px; z-index:2; }
-#live-clips video { max-width:100%; }
-@media (max-width: 800px) { #pipeline-status { position:static; } }
+.danger-btn, button.danger-btn {
+    background: rgba(127, 29, 29, 0.35) !important;
+    border: 1px solid rgba(248, 113, 113, 0.45) !important;
+    color: #fecaca !important;
+    font-weight: 700 !important;
+    backdrop-filter: blur(10px);
+    transition: background 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease !important;
+}
+.danger-btn:hover, button.danger-btn:hover {
+    background: rgba(185, 28, 28, 0.5) !important;
+    color: #fff1f2 !important;
+    box-shadow: 0 12px 32px -14px rgba(248, 113, 113, 0.7) !important;
+    transform: translateY(-1px) !important;
+}
+
+/* ---------- review & history studio modules ---------- */
+.review-card, .history-card {
+    padding: 16px 16px 14px !important;
+    border-radius: 20px !important;
+}
+.review-card .gr-group, .history-card .gr-group { border: none !important; background: transparent !important; }
+.shift-grid {
+    display: grid !important;
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+    gap: 6px !important;
+    margin-top: 4px !important;
+}
+.pill-btn, button.pill-btn {
+    min-width: 0 !important;
+    padding: 5px 4px !important;
+    font-size: 11px !important;
+    font-weight: 700 !important;
+    line-height: 1.2 !important;
+    border-radius: 999px !important;
+    border: 1px solid rgba(99, 102, 241, 0.35) !important;
+    background: rgba(30, 41, 59, 0.75) !important;
+    color: #c7d2fe !important;
+    box-shadow: none !important;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease !important;
+}
+.pill-btn:hover, button.pill-btn:hover {
+    background: rgba(99, 102, 241, 0.35) !important;
+    border-color: rgba(34, 211, 238, 0.55) !important;
+    color: #fff !important;
+    transform: translateY(-1px) !important;
+}
+.review-player, .history-preview {
+    border: 1px solid rgba(99, 102, 241, 0.3) !important;
+    border-radius: 16px !important;
+    background: #020617 !important;
+    padding: 8px !important;
+    overflow: hidden;
+}
+.review-player video, .history-preview video {
+    width: 100% !important;
+    border-radius: 12px !important;
+    display: block;
+    background: #020617;
+}
+
+/* ---------- step plate ---------- */
+.bc-step {
+    position: relative;
+    overflow: hidden;
+    padding: 16px 18px 14px;
+    border-radius: 16px;
+    border: 1px solid rgba(99, 102, 241, 0.3);
+    background: linear-gradient(130deg, rgba(30, 41, 59, 0.92), rgba(15, 23, 42, 0.94));
+    color: var(--bc-text);
+    box-shadow: 0 18px 40px -28px rgba(2, 6, 23, 0.95);
+}
+.bc-step::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 3px;
+    background: linear-gradient(180deg, var(--bc-cyan), var(--bc-indigo));
+}
+.bc-step-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 15px;
+    line-height: 1.35;
+}
+.bc-step-icon { font-size: 18px; }
+.bc-step-title { font-weight: 700; }
+.bc-step-counter {
+    display: inline-block;
+    margin-right: 6px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    letter-spacing: 0.05em;
+    color: #a5b4fc;
+    background: rgba(99, 102, 241, 0.18);
+    border: 1px solid rgba(99, 102, 241, 0.35);
+}
+.bc-step-detail {
+    margin-top: 6px;
+    color: var(--bc-muted);
+    font-size: 12.5px;
+    line-height: 1.45;
+}
+.bc-step-track {
+    height: 6px;
+    margin-top: 12px;
+    border-radius: 999px;
+    background: #1e293b;
+    overflow: hidden;
+}
+.bc-step-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #22c55e, #22d3ee, #6366f1);
+    background-size: 200% 100%;
+    animation: bc-flow 2.4s linear infinite;
+    transition: width 0.45s ease;
+}
+@keyframes bc-flow {
+    0% { background-position: 0% 50%; }
+    100% { background-position: 200% 50%; }
+}
+.bc-step-dots { display: flex; gap: 6px; margin-top: 9px; }
+.bc-step-dot {
+    width: 22px;
+    height: 4px;
+    border-radius: 999px;
+    background: #1e293b;
+    transition: background 0.25s ease, box-shadow 0.25s ease;
+}
+.bc-step-dot-on {
+    background: linear-gradient(90deg, #6366f1, #22d3ee);
+    box-shadow: 0 0 10px rgba(34, 211, 238, 0.55);
+}
+
+/* ---------- clip cards ---------- */
+.bc-card-list, .bc-live-cards { display: flex; flex-direction: column; gap: 18px; }
+.bc-notice {
+    padding: 14px 18px;
+    border: 1px solid rgba(99, 102, 241, 0.3);
+    border-left: 4px solid var(--bc-cyan);
+    border-radius: 14px;
+    background: rgba(15, 23, 42, 0.9);
+    color: var(--bc-text);
+    line-height: 1.5;
+}
+.bc-clip-card {
+    position: relative;
+    overflow: hidden;
+    padding: 16px;
+    border-radius: 20px;
+    border: 1px solid rgba(99, 102, 241, 0.28);
+    background: linear-gradient(180deg, rgba(30, 41, 59, 0.9), rgba(15, 23, 42, 0.95));
+    box-shadow: 0 22px 48px -30px rgba(2, 6, 23, 0.95), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    color: #f8fafc;
+}
+.bc-clip-card::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--bc-indigo), var(--bc-cyan));
+    opacity: 0.85;
+}
+.bc-clip-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+}
+.bc-clip-title { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.bc-clip-index { font-weight: 800; font-size: 16px; letter-spacing: 0.01em; }
+.bc-clip-name { color: var(--bc-muted); font-size: 13px; font-weight: 600; }
+.bc-clip-meta { display: flex; align-items: center; gap: 8px; }
+.bc-duration-badge {
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    color: #cbd5e1;
+    background: rgba(2, 6, 23, 0.65);
+    border: 1px solid #334155;
+}
+.bc-score {
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    color: #fff;
+}
+.bc-score-high { background: linear-gradient(135deg, #059669, #22c55e); box-shadow: 0 0 20px rgba(34, 197, 94, 0.35); }
+.bc-score-mid { background: linear-gradient(135deg, #4f46e5, #818cf8); box-shadow: 0 0 20px rgba(99, 102, 241, 0.35); }
+.bc-score-low { background: linear-gradient(135deg, #475569, #64748b); }
+.bc-video-shell {
+    display: flex;
+    justify-content: center;
+    padding: 8px;
+    border-radius: 16px;
+    border: 1px solid #1e293b;
+    background: #020617;
+}
+.bc-clip-foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-top: 12px;
+}
+.bc-clip-mode {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #818cf8;
+}
+.bc-download {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 18px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 700;
+    color: #fff !important;
+    text-decoration: none !important;
+    background: linear-gradient(135deg, #2563eb, #6366f1);
+    border: 1px solid rgba(165, 180, 252, 0.35);
+    box-shadow: 0 12px 28px -16px rgba(99, 102, 241, 0.9);
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+.bc-download:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 16px 34px -14px rgba(34, 211, 238, 0.6);
+}
+#pipeline-status { position: sticky; top: 8px; z-index: 2; }
+#live-clips video { max-width: 100%; }
+@media (max-width: 800px) {
+    #pipeline-status { position: static; }
+    .bc-clip-head, .bc-clip-foot { align-items: flex-start; }
+    .shift-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+}
 """
 
 with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as demo:
     gr.Markdown(
         """
         # 🎬 BurmaldaCutter
-        ### Длинный стрим → вертикальные клипы с AI-субтитрами
-        """
+        Длинный стрим → вертикальные клипы с AI-субтитрами. Студийный пайплайн: Whisper, LLM-отбор и FFmpeg в одном окне.
+        <div class="studio-badges">
+        <span class="studio-badge">🎙 Whisper</span>
+        <span class="studio-badge">🧠 LLM</span>
+        <span class="studio-badge">🎞 FFmpeg</span>
+        </div>
+        """,
+        elem_classes=["studio-header"]
     )
     with gr.Row():
         with gr.Column(scale=1, elem_classes=["left-panel"]):
@@ -5107,219 +5563,236 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
 
             with gr.Tabs():
                 with gr.Tab("🎥 Кадр и вебка"):
-                    with gr.Row():
-                        clip_format = gr.Dropdown(
-                            choices=["9:16", "4:5", "1:1", "16:9"],
-                            value="9:16",
-                            label="Формат клипа",
-                            info="1:1 и 16:9 всегда без вебки сверху"
+                    with gr.Group(elem_classes=["sub-card"]):
+                        gr.Markdown("🖼 Формат и кроп", elem_classes=["panel-title"])
+                        with gr.Row():
+                            clip_format = gr.Dropdown(
+                                choices=["9:16", "4:5", "1:1", "16:9"],
+                                value="9:16",
+                                label="Формат клипа",
+                                info="1:1 и 16:9 всегда без вебки сверху"
+                            )
+                            crop_offset = gr.Dropdown(
+                                choices=["Авто-трекинг", "Центр", "Левее", "Правее"],
+                                value="Авто-трекинг",
+                                label="Позиция обрезки (Crop Offset)",
+                                info="Смещение или авто-трекинг"
+                            )
+                        with gr.Row():
+                            layout_mode = gr.Dropdown(
+                                choices=["Обычный кроп", "Вебка сверху"],
+                                value="Обычный кроп",
+                                label="Режим компоновки кадра",
+                                info="Стиль размещения контента"
+                            )
+                            webcam_pos = gr.Dropdown(
+                                choices=["Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
+                                         "Нижний правый угол", "По центру слева", "По центру справа"],
+                                value="Верхний левый угол",
+                                label="Позиция веб-камеры в исходнике",
+                                info="Угол или центральная зона (треть экрана) — откуда вырезать вебку"
+                            )
+                    with gr.Group(elem_classes=["sub-card"]):
+                        gr.Markdown("🎥 Геометрия веб-камеры", elem_classes=["panel-title"])
+                        webcam_height_pct = gr.Slider(
+                            minimum=20,
+                            maximum=40,
+                            value=30,
+                            step=5,
+                            label="Высота веб-камеры (%)",
+                            info="Доля высоты итогового видео"
                         )
-                        crop_offset = gr.Dropdown(
-                            choices=["Авто-трекинг", "Центр", "Левее", "Правее"],
-                            value="Авто-трекинг",
-                            label="Позиция обрезки (Crop Offset)",
-                            info="Смещение или авто-трекинг"
+                        with gr.Row():
+                            webcam_zoom = gr.Slider(
+                                minimum=1.0,
+                                maximum=2.2,
+                                value=1.35,
+                                step=0.05,
+                                label="Зум веб-камеры",
+                                info="Больше — плотнее рамка вокруг лица"
+                            )
+                            webcam_face_center = gr.Checkbox(
+                                value=False,
+                                label="Автоцентр вебки по лицу",
+                                info=("YuNet-детектор OpenCV сам наводит рамку на стримера" if face_ok
+                                      else "OpenCV не найден — автоцентр недоступен")
+                            )
+                        with gr.Row():
+                            webcam_offset_x = gr.Slider(
+                                minimum=0,
+                                maximum=100,
+                                value=0,
+                                step=1,
+                                label="Смещение вебки по X (%)",
+                                info="0 — вплотную к краю кадра, 100 — к центру"
+                            )
+                            webcam_offset_y = gr.Slider(
+                                minimum=0,
+                                maximum=100,
+                                value=0,
+                                step=1,
+                                label="Смещение вебки по Y (%)",
+                                info="0 — к верхней кромке зоны, 100 — к нижней"
+                            )
+                    with gr.Group(elem_classes=["sub-card"]):
+                        gr.Markdown("👁 Контроль кадра", elem_classes=["panel-title"])
+                        with gr.Row():
+                            preview_seconds = gr.Number(
+                                value=0,
+                                precision=1,
+                                label="Секунда кадра (0 = 25 % ролика)",
+                                info="Точка, по которой проверяется рамка",
+                                scale=2
+                            )
+                            preview_btn = gr.Button("👁 Проверить кадр", size="sm", scale=1)
+                        preview_image = gr.Image(
+                            label="Предпросмотр рамки вебки",
+                            interactive=False,
+                            height=260
                         )
-                    with gr.Row():
-                        layout_mode = gr.Dropdown(
-                            choices=["Обычный кроп", "Вебка сверху"],
-                            value="Обычный кроп",
-                            label="Режим компоновки кадра",
-                            info="Стиль размещения контента"
-                        )
-                        webcam_pos = gr.Dropdown(
-                            choices=["Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
-                                     "Нижний правый угол", "По центру слева", "По центру справа"],
-                            value="Верхний левый угол",
-                            label="Позиция веб-камеры в исходнике",
-                            info="Угол или центральная зона (треть экрана) — откуда вырезать вебку"
-                        )
-                    webcam_height_pct = gr.Slider(
-                        minimum=20,
-                        maximum=40,
-                        value=30,
-                        step=5,
-                        label="Высота веб-камеры (%)",
-                        info="Доля высоты итогового видео"
-                    )
-                    with gr.Row():
-                        webcam_zoom = gr.Slider(
-                            minimum=1.0,
-                            maximum=2.2,
-                            value=1.35,
-                            step=0.05,
-                            label="Зум веб-камеры",
-                            info="Больше — плотнее рамка вокруг лица"
-                        )
-                        webcam_face_center = gr.Checkbox(
-                            value=False,
-                            label="Автоцентр вебки по лицу",
-                            info=("YuNet-детектор OpenCV сам наводит рамку на стримера" if face_ok
-                                  else "OpenCV не найден — автоцентр недоступен")
-                        )
-                    with gr.Row():
-                        webcam_offset_x = gr.Slider(
-                            minimum=0,
-                            maximum=100,
-                            value=0,
-                            step=1,
-                            label="Смещение вебки по X (%)",
-                            info="0 — вплотную к краю кадра, 100 — к центру"
-                        )
-                        webcam_offset_y = gr.Slider(
-                            minimum=0,
-                            maximum=100,
-                            value=0,
-                            step=1,
-                            label="Смещение вебки по Y (%)",
-                            info="0 — к верхней кромке зоны, 100 — к нижней"
-                        )
-                    with gr.Row():
-                        preview_seconds = gr.Number(
-                            value=0,
-                            precision=1,
-                            label="Секунда кадра (0 = 25 % ролика)",
-                            info="Точка, по которой проверяется рамка",
-                            scale=2
-                        )
-                        preview_btn = gr.Button("👁 Проверить кадр", size="sm", scale=1)
-                    preview_image = gr.Image(
-                        label="Предпросмотр рамки вебки",
-                        interactive=False,
-                        height=260
-                    )
-                    preview_composition = gr.Image(label="Предпросмотр итоговой композиции",
-                                                   interactive=False, height=320)
-                    preview_state = gr.State(value=None)
-                    preview_status = gr.Markdown("Стоп-кадр загружается кнопкой; рамки обновляются без декодирования видео.",
-                                                 elem_classes=["preset-status"])
+                        preview_composition = gr.Image(label="Предпросмотр итоговой композиции",
+                                                       interactive=False, height=320)
+                        preview_state = gr.State(value=None)
+                        preview_status = gr.Markdown("Стоп-кадр загружается кнопкой; рамки обновляются без декодирования видео.",
+                                                     elem_classes=["preset-status"])
 
                 with gr.Tab("💬 Субтитры и нарезка"):
-                    content_profile = gr.Dropdown(
-                        choices=list(CONTENT_PROFILE_LABELS),
-                        value=PROFILES[DEFAULT_PROFILE]["label"],
-                        label="Профиль контента",
-                        info="Меняет отбор и критерии LLM, не геометрию или границы клипа"
-                    )
-                    with gr.Row():
-                        subtitle_style = gr.Dropdown(
-                            choices=list(SUBTITLE_PRESETS.keys()),
-                            value=DEFAULT_SUBTITLE_STYLE,
-                            label="Стиль субтитров",
-                            info="Акцентное слово подсвечивается и «подпрыгивает»"
+                    with gr.Group(elem_classes=["sub-card"]):
+                        gr.Markdown("🎯 Отбор моментов", elem_classes=["panel-title"])
+                        content_profile = gr.Dropdown(
+                            choices=list(CONTENT_PROFILE_LABELS),
+                            value=PROFILES[DEFAULT_PROFILE]["label"],
+                            label="Профиль контента",
+                            info="Меняет отбор и критерии LLM, не геометрию или границы клипа"
                         )
-                        subtitle_font_size = gr.Slider(
-                            minimum=40,
-                            maximum=110,
-                            value=68,
-                            step=2,
-                            label="Размер шрифта субтитров",
-                            info="Пиксели при ширине 1080"
+                        with gr.Row():
+                            target_length = gr.Slider(
+                                minimum=20,
+                                maximum=60,
+                                value=40,
+                                step=5,
+                                label="Желаемая длина клипа (сек)",
+                                info="Длина нарезанных отрезков"
+                            )
+                            juicy_threshold = gr.Slider(
+                                minimum=50,
+                                maximum=95,
+                                value=75,
+                                step=1,
+                                label="Порог сочности (Score min threshold)",
+                                info="Минимальный балл включительно: математика или LLM; шкалы отличаются"
+                            )
+                        max_clips = gr.Number(
+                            value=0,
+                            precision=0,
+                            label="Максимум клипов (0 = без ограничений)",
+                            info="Лимит количества клипов"
                         )
-                    with gr.Row():
-                        margin_v = gr.Number(
-                            value=420,
-                            label="Отступ субтитров снизу MarginV (px)",
-                            info="Оставляет чистое место под баннеры"
-                        )
-                        whisper_language = gr.Dropdown(
-                            choices=list(WHISPER_LANGUAGE_CHOICES.keys()),
-                            value=DEFAULT_WHISPER_LANGUAGE,
-                            label="Язык распознавания Whisper",
-                            info=("ru — русская речь, автоопределение — игры и микс языков, "
-                                  "en — английская речь")
-                        )
-                    with gr.Row():
-                        target_length = gr.Slider(
-                            minimum=20,
-                            maximum=60,
-                            value=40,
-                            step=5,
-                            label="Желаемая длина клипа (сек)",
-                            info="Длина нарезанных отрезков"
-                        )
-                        juicy_threshold = gr.Slider(
-                            minimum=50,
-                            maximum=95,
-                            value=75,
-                            step=1,
-                            label="Порог сочности (Score min threshold)",
-                            info="Минимальный балл включительно: математика или LLM; шкалы отличаются"
-                        )
-                    max_clips = gr.Number(
-                        value=0,
-                        precision=0,
-                        label="Максимум клипов (0 = без ограничений)",
-                        info="Лимит количества клипов"
-                    )
-                    with gr.Row():
-                        range_start_input = gr.Textbox(
+                        with gr.Row():
+                            range_start_input = gr.Textbox(
+                                value="",
+                                label="Начало интервала (сек или MM:SS)",
+                                placeholder="0 или 01:20",
+                                info="Необязательно"
+                            )
+                            range_end_input = gr.Textbox(
+                                value="",
+                                label="Конец интервала (сек или MM:SS)",
+                                placeholder="600 или 15:00",
+                                info="Необязательно"
+                            )
+                    with gr.Group(elem_classes=["sub-card"]):
+                        gr.Markdown("💬 Субтитры и распознавание", elem_classes=["panel-title"])
+                        with gr.Row():
+                            subtitle_style = gr.Dropdown(
+                                choices=list(SUBTITLE_PRESETS.keys()),
+                                value=DEFAULT_SUBTITLE_STYLE,
+                                label="Стиль субтитров",
+                                info="Акцентное слово подсвечивается и «подпрыгивает»"
+                            )
+                            subtitle_font_size = gr.Slider(
+                                minimum=40,
+                                maximum=110,
+                                value=68,
+                                step=2,
+                                label="Размер шрифта субтитров",
+                                info="Пиксели при ширине 1080"
+                            )
+                        with gr.Row():
+                            margin_v = gr.Number(
+                                value=420,
+                                label="Отступ субтитров снизу MarginV (px)",
+                                info="Оставляет чистое место под баннеры"
+                            )
+                            whisper_language = gr.Dropdown(
+                                choices=list(WHISPER_LANGUAGE_CHOICES.keys()),
+                                value=DEFAULT_WHISPER_LANGUAGE,
+                                label="Язык распознавания Whisper",
+                                info=("ru — русская речь, автоопределение — игры и микс языков, "
+                                      "en — английская речь")
+                            )
+                        dictionary_text = gr.Textbox(
                             value="",
-                            label="Начало интервала (сек или MM:SS)",
-                            placeholder="0 или 01:20",
-                            info="Необязательно"
+                            lines=4,
+                            label="Словарь замен для субтитров",
+                            placeholder=EXAMPLE_DICTIONARY,
+                            info=("По строке «ошибка -> исправление». Меняет только текст субтитров; "
+                                  "исправления подмешиваются в подсказку Whisper (новый анализ)")
                         )
-                        range_end_input = gr.Textbox(
-                            value="",
-                            label="Конец интервала (сек или MM:SS)",
-                            placeholder="600 или 15:00",
-                            info="Необязательно"
+                    with gr.Group(elem_classes=["sub-card"]):
+                        gr.Markdown("🎬 Перед рендером", elem_classes=["panel-title"])
+                        review_enabled = gr.Checkbox(
+                            value=False,
+                            label="Ревью кандидатов перед рендером",
+                            info="После отбора пайплайн остановится до FFmpeg: вы выберете клипы сами"
                         )
-                    review_enabled = gr.Checkbox(
-                        value=False,
-                        label="Ревью кандидатов перед рендером",
-                        info="После отбора пайплайн остановится до FFmpeg: вы выберете клипы сами"
-                    )
-                    dictionary_text = gr.Textbox(
-                        value="",
-                        lines=4,
-                        label="Словарь замен для субтитров",
-                        placeholder=EXAMPLE_DICTIONARY,
-                        info=("По строке «ошибка -> исправление». Меняет только текст субтитров; "
-                              "исправления подмешиваются в подсказку Whisper (новый анализ)")
-                    )
 
                 with gr.Tab("🤖 Нейросеть (LLM)"):
-                    llm_provider = gr.Dropdown(
-                        choices=list(LLM_PROVIDERS.keys()),
-                        value=DEFAULT_LLM_PROVIDER,
-                        label="Провайдер LLM",
-                        info="Groq / Cerebras / OpenRouter — облако, Ollama — локально и без лимитов"
-                    )
-                    with gr.Row():
-                        llm_model = gr.Textbox(
-                            value=LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["model"],
-                            label="Модель",
-                            info="Любой id модели у выбранного провайдера"
+                    with gr.Group(elem_classes=["sub-card"]):
+                        gr.Markdown("🧠 Провайдер и доступ", elem_classes=["panel-title"])
+                        llm_provider = gr.Dropdown(
+                            choices=list(LLM_PROVIDERS.keys()),
+                            value=DEFAULT_LLM_PROVIDER,
+                            label="Провайдер LLM",
+                            info="Groq / Cerebras / OpenRouter — облако, Ollama — локально и без лимитов"
                         )
-                        llm_key_input = gr.Textbox(
-                            value=os.environ.get(LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["key_env"], ""),
-                            type="password",
-                            label="API Key провайдера",
-                            info="Для Ollama не нужен; можно задать в .env (GROQ_API_KEY и т.п.)"
+                        with gr.Row():
+                            llm_model = gr.Textbox(
+                                value=LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["model"],
+                                label="Модель",
+                                info="Любой id модели у выбранного провайдера"
+                            )
+                            llm_key_input = gr.Textbox(
+                                value=os.environ.get(LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["key_env"], ""),
+                                type="password",
+                                label="API Key провайдера",
+                                info="Для Ollama не нужен; можно задать в .env (GROQ_API_KEY и т.п.)"
+                            )
+                        llm_base_url = gr.Textbox(
+                            value=LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["base_url"],
+                            label="Base URL (OpenAI-совместимый)",
+                            info="Подставляется автоматически при смене провайдера"
                         )
-                    llm_base_url = gr.Textbox(
-                        value=LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["base_url"],
-                        label="Base URL (OpenAI-совместимый)",
-                        info="Подставляется автоматически при смене провайдера"
-                    )
-                    use_llm = gr.Checkbox(
-                        value=bool(llm_api_key(DEFAULT_LLM_PROVIDER)),
-                        label="Умный LLM-отбор моментов",
-                        info="Оценка батчами в пределах бюджета: отсев рекламы, хук, заголовки клипов"
-                    )
+                    with gr.Group(elem_classes=["sub-card"]):
+                        gr.Markdown("✨ Умный отбор", elem_classes=["panel-title"])
+                        use_llm = gr.Checkbox(
+                            value=bool(llm_api_key(DEFAULT_LLM_PROVIDER)),
+                            label="Умный LLM-отбор моментов",
+                            info="Оценка батчами в пределах бюджета: отсев рекламы, хук, заголовки клипов"
+                        )
                     llm_provider.change(
                         fn=llm_provider_fields,
                         inputs=[llm_provider],
                         outputs=[llm_model, llm_base_url, llm_key_input]
                     )
 
-            with gr.Row():
+            with gr.Row(elem_classes=["action-row"]):
                 cut_btn = gr.Button("⚡ Нарезать клипы", variant="primary", elem_classes=["accent-btn"])
-                stop_btn = gr.Button("🛑 остановить бурмалду", variant="stop")
+                stop_btn = gr.Button("🛑 остановить бурмалду", variant="stop",
+                                     elem_classes=["danger-btn"])
 
         with gr.Column(scale=1):
-            gr.Markdown("### 🔥 Готовые вертикальные клипы")
+            gr.Markdown("🔥 Готовые вертикальные клипы", elem_classes=["panel-title"])
             pipeline_status = gr.HTML(value="Готов к обработке.", elem_id="pipeline-status")
             pipeline_payload = gr.HTML(value="", visible=False)
             clips_feed = make_clips_feed()
@@ -5327,28 +5800,28 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                 open_folder_btn = gr.Button("📂 Открыть папку output", size="sm")
             folder_status = gr.Markdown("", elem_classes=["preset-status"])
             file_output = gr.Files(label="Файлы для скачивания", visible=True)
-            with gr.Group():
-                gr.Markdown("### 📝 Ревью кандидатов")
+            with gr.Group(elem_classes=["sub-card", "review-card"]):
+                gr.Markdown("📝 Ревью кандидатов", elem_classes=["panel-title"])
                 review_status = gr.Markdown("Включите «Ревью кандидатов перед рендером» во вкладке нарезки.",
                                             elem_classes=["preset-status"])
                 review_selection = gr.CheckboxGroup(choices=[], value=[],
                                                     label="Кандидаты для рендера")
                 review_current = gr.Dropdown(choices=[], value=None,
                                              label="Кандидат для сдвига границ")
-                review_player = gr.HTML(value="")
+                review_player = gr.HTML(value="", elem_classes=["review-player"])
                 review_shift_buttons = []
                 for edge, title in (("start", "Начало"), ("end", "Конец")):
-                    with gr.Row():
+                    with gr.Row(elem_classes=["shift-grid"]):
                         for delta in (-2, -1, 1, 2):
                             review_shift_buttons.append((edge, delta, gr.Button(
-                                "%s %+dс" % (title, delta), size="sm")))
+                                "%s %+dс" % (title, delta), size="sm", elem_classes=["pill-btn"])))
                 review_render = gr.Button("🎬 Рендерить выбранные", variant="primary")
-            with gr.Group():
-                gr.Markdown("### 📚 История output")
+            with gr.Group(elem_classes=["sub-card", "history-card"]):
+                gr.Markdown("📚 История output", elem_classes=["panel-title"])
                 history_refresh = gr.Button("🔄 Обновить историю", size="sm")
                 history_runs = gr.Dropdown(choices=[], value=None, label="Запуск из истории")
                 history_selection = gr.Dropdown(choices=[], value=None, label="Клип из истории")
-                history_preview = gr.HTML(value="")
+                history_preview = gr.HTML(value="", elem_classes=["history-preview"])
                 history_files = gr.Files(label="История — скачать выбранный клип")
                 history_open = gr.Button("📂 Открыть папку выбранного клипа", size="sm")
                 history_confirm = gr.Checkbox(value=False, label="Подтверждаю удаление выбранного MP4")
@@ -5360,10 +5833,10 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                 history_edit_load = gr.Button("✂️ Загрузить для правки", size="sm")
                 history_shift_buttons = []
                 for edge, title in (("start", "Начало"), ("end", "Конец")):
-                    with gr.Row():
+                    with gr.Row(elem_classes=["shift-grid"]):
                         for delta in (-2, -1, 1, 2):
                             history_shift_buttons.append((edge, delta, gr.Button(
-                                "%s %+dс" % (title, delta), size="sm")))
+                                "%s %+dс" % (title, delta), size="sm", elem_classes=["pill-btn"])))
                 history_rerender = gr.Button("🔄 Перерендерить с текущими настройками",
                                              variant="primary")
                 history_edit_status = gr.Markdown("", elem_classes=["preset-status"])
