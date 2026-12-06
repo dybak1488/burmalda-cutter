@@ -5020,9 +5020,11 @@ def make_clips_feed():
 CUSTOM_CSS = """
 :root {
     --bc-bg: #090d16;
-    --bc-panel: rgba(15, 23, 42, 0.85);
-    --bc-line: rgba(99, 102, 241, 0.25);
+    --bc-panel: #111827;
+    --bc-input: #0b0f19;
+    --bc-line: #1f2937;
     --bc-indigo: #6366f1;
+    --bc-primary: #4f46e5;
     --bc-cyan: #22d3ee;
     --bc-text: #e2e8f0;
     --bc-muted: #94a3b8;
@@ -5042,22 +5044,22 @@ body, .gradio-container {
     margin: 0 auto !important;
     padding: 18px 20px 48px !important;
     /* repaint Gradio's own surfaces, not only the page background */
-    --block-background-fill: rgba(15, 23, 42, 0.72);
-    --background-fill-primary: rgba(15, 23, 42, 0.9);
-    --background-fill-secondary: rgba(2, 6, 23, 0.7);
-    --border-color-primary: rgba(99, 102, 241, 0.25);
+    --block-background-fill: #111827;
+    --background-fill-primary: #111827;
+    --background-fill-secondary: var(--bc-input);
+    --border-color-primary: #1f2937;
     --border-color-accent: rgba(34, 211, 238, 0.45);
     --body-text-color: #e2e8f0;
     --body-text-color-subdued: #94a3b8;
     --block-label-text-color: #94a3b8;
     --block-info-text-color: #94a3b8;
     --block-title-text-color: #e2e8f0;
-    --input-background-fill: rgba(2, 6, 23, 0.68);
-    --input-border-color: rgba(99, 102, 241, 0.22);
-    --button-secondary-background-fill: rgba(30, 41, 59, 0.8);
+    --input-background-fill: var(--bc-input);
+    --input-border-color: #1f2937;
+    --button-secondary-background-fill: #1f2937;
     --button-secondary-text-color: #e2e8f0;
-    --button-secondary-border-color: rgba(99, 102, 241, 0.3);
-    --table-border-color: rgba(99, 102, 241, 0.2);
+    --button-secondary-border-color: #334155;
+    --table-border-color: #1f2937;
     --checkbox-background-color-selected: #6366f1;
     --slider-color: #6366f1;
     --color-accent: #6366f1;
@@ -5137,15 +5139,46 @@ body, .gradio-container {
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
-/* ---------- panels & fields ---------- */
-.sub-card {
+/* ---------- panels & fields ----------
+   No backdrop-filter and no overflow clipping on anything that can contain a
+   Dropdown: both create/extend a stacking context that hides Gradio's option
+   list behind the next card. */
+.gradio-container .sub-card, .sub-card {
     padding: 14px 16px !important;
     margin-bottom: 10px !important;
     border-radius: 18px !important;
     border: 1px solid var(--bc-line) !important;
     background: var(--bc-panel) !important;
-    backdrop-filter: blur(12px);
+    overflow: visible !important;
     box-shadow: 0 18px 42px -30px rgba(2, 6, 23, 0.95), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+.gradio-container .group, .gradio-container .gr-group, .gradio-container .form {
+    background: var(--bc-panel) !important;
+    border-color: var(--bc-line) !important;
+    overflow: visible !important;
+}
+.gradio-container .tabs, .gradio-container .tabitem, .gradio-container .tab-nav,
+.gradio-container .panel-box {
+    overflow: visible !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+}
+/* Gradio 6 renders the option list in-flow inside the dropdown; keep it above
+   every neighbouring card instead of letting the card background cover it. */
+.gradio-container .options, .gradio-container ul.options,
+.gradio-container [role="listbox"] {
+    z-index: 1000 !important;
+    background: var(--bc-input) !important;
+    border: 1px solid var(--bc-line) !important;
+    border-radius: 10px !important;
+    box-shadow: 0 20px 40px -18px rgba(0, 0, 0, 0.85) !important;
+}
+.gradio-container .options li, .gradio-container ul.options li {
+    color: var(--bc-text) !important;
+}
+.gradio-container .options li:hover, .gradio-container ul.options li:hover,
+.gradio-container .options .selected, .gradio-container ul.options .selected {
+    background: rgba(79, 70, 229, 0.35) !important;
 }
 .panel-title, .panel-title p {
     margin: 0 0 6px 0 !important;
@@ -5160,8 +5193,8 @@ body, .gradio-container {
 /* input fields: dark wells with a calm focus ring */
 .gradio-container input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
 .gradio-container textarea {
-    background: rgba(2, 6, 23, 0.68) !important;
-    border: 1px solid rgba(99, 102, 241, 0.22) !important;
+    background: var(--bc-input) !important;
+    border: 1px solid var(--bc-line) !important;
     border-radius: 10px !important;
     color: var(--bc-text) !important;
     transition: border-color 0.18s ease, box-shadow 0.18s ease !important;
@@ -5219,7 +5252,7 @@ body, .gradio-container {
     background: var(--bc-panel) !important;
     border: 1px solid var(--bc-line) !important;
     border-radius: 16px !important;
-    backdrop-filter: blur(12px);
+    overflow: visible !important;
 }
 .preset-status, .preset-status p {
     font-size: 12px !important;
@@ -5254,6 +5287,20 @@ body, .gradio-container {
 @keyframes bc-pulse {
     0%, 100% { box-shadow: 0 0 0 1px rgba(165, 180, 252, 0.35), 0 16px 40px -14px rgba(34, 211, 238, 0.45); }
     50% { box-shadow: 0 0 22px 2px rgba(99, 102, 241, 0.45), 0 20px 50px -12px rgba(34, 211, 238, 0.6); }
+}
+/* secondary primary buttons (render, rerender) use the indigo brand colour
+   instead of Gradio's orange; the gradient CTA keeps its own class */
+.gradio-container button.primary:not(.accent-btn),
+.gradio-container button[variant="primary"]:not(.accent-btn) {
+    background: var(--bc-primary) !important;
+    border: 1px solid #4338ca !important;
+    color: #fff !important;
+    box-shadow: 0 12px 28px -18px rgba(79, 70, 229, 0.9) !important;
+}
+.gradio-container button.primary:not(.accent-btn):hover,
+.gradio-container button[variant="primary"]:not(.accent-btn):hover {
+    background: #4338ca !important;
+    border-color: #4f46e5 !important;
 }
 .danger-btn, button.danger-btn {
     background: rgba(127, 29, 29, 0.35) !important;
@@ -5569,12 +5616,14 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             clip_format = gr.Dropdown(
                                 choices=["9:16", "4:5", "1:1", "16:9"],
                                 value="9:16",
+                                filterable=False,
                                 label="Формат клипа",
                                 info="1:1 и 16:9 всегда без вебки сверху"
                             )
                             crop_offset = gr.Dropdown(
                                 choices=["Авто-трекинг", "Центр", "Левее", "Правее"],
                                 value="Авто-трекинг",
+                                filterable=False,
                                 label="Позиция обрезки (Crop Offset)",
                                 info="Смещение или авто-трекинг"
                             )
@@ -5582,6 +5631,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             layout_mode = gr.Dropdown(
                                 choices=["Обычный кроп", "Вебка сверху"],
                                 value="Обычный кроп",
+                                filterable=False,
                                 label="Режим компоновки кадра",
                                 info="Стиль размещения контента"
                             )
@@ -5589,6 +5639,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                                 choices=["Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
                                          "Нижний правый угол", "По центру слева", "По центру справа"],
                                 value="Верхний левый угол",
+                                filterable=False,
                                 label="Позиция веб-камеры в исходнике",
                                 info="Угол или центральная зона (треть экрана) — откуда вырезать вебку"
                             )
@@ -5602,38 +5653,37 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             label="Высота веб-камеры (%)",
                             info="Доля высоты итогового видео"
                         )
-                        with gr.Row():
-                            webcam_zoom = gr.Slider(
-                                minimum=1.0,
-                                maximum=2.2,
-                                value=1.35,
-                                step=0.05,
-                                label="Зум веб-камеры",
-                                info="Больше — плотнее рамка вокруг лица"
-                            )
-                            webcam_face_center = gr.Checkbox(
-                                value=False,
-                                label="Автоцентр вебки по лицу",
-                                info=("YuNet-детектор OpenCV сам наводит рамку на стримера" if face_ok
-                                      else "OpenCV не найден — автоцентр недоступен")
-                            )
-                        with gr.Row():
-                            webcam_offset_x = gr.Slider(
-                                minimum=0,
-                                maximum=100,
-                                value=0,
-                                step=1,
-                                label="Смещение вебки по X (%)",
-                                info="0 — вплотную к краю кадра, 100 — к центру"
-                            )
-                            webcam_offset_y = gr.Slider(
-                                minimum=0,
-                                maximum=100,
-                                value=0,
-                                step=1,
-                                label="Смещение вебки по Y (%)",
-                                info="0 — к верхней кромке зоны, 100 — к нижней"
-                            )
+                        # full-width rows: sliders squeezed into half-columns break their captions
+                        webcam_zoom = gr.Slider(
+                            minimum=1.0,
+                            maximum=2.2,
+                            value=1.35,
+                            step=0.05,
+                            label="Зум веб-камеры",
+                            info="Больше — плотнее рамка вокруг лица"
+                        )
+                        webcam_face_center = gr.Checkbox(
+                            value=False,
+                            label="Автоцентр вебки по лицу",
+                            info=("YuNet-детектор OpenCV сам наводит рамку на стримера" if face_ok
+                                  else "OpenCV не найден — автоцентр недоступен")
+                        )
+                        webcam_offset_x = gr.Slider(
+                            minimum=0,
+                            maximum=100,
+                            value=0,
+                            step=1,
+                            label="Смещение вебки по X (%)",
+                            info="0 — вплотную к краю кадра, 100 — к центру"
+                        )
+                        webcam_offset_y = gr.Slider(
+                            minimum=0,
+                            maximum=100,
+                            value=0,
+                            step=1,
+                            label="Смещение вебки по Y (%)",
+                            info="0 — к верхней кромке зоны, 100 — к нижней"
+                        )
                     with gr.Group(elem_classes=["sub-card"]):
                         gr.Markdown("👁 Контроль кадра", elem_classes=["panel-title"])
                         with gr.Row():
@@ -5662,6 +5712,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                         content_profile = gr.Dropdown(
                             choices=list(CONTENT_PROFILE_LABELS),
                             value=PROFILES[DEFAULT_PROFILE]["label"],
+                            filterable=False,
                             label="Профиль контента",
                             info="Меняет отбор и критерии LLM, не геометрию или границы клипа"
                         )
@@ -5707,6 +5758,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             subtitle_style = gr.Dropdown(
                                 choices=list(SUBTITLE_PRESETS.keys()),
                                 value=DEFAULT_SUBTITLE_STYLE,
+                                filterable=False,
                                 label="Стиль субтитров",
                                 info="Акцентное слово подсвечивается и «подпрыгивает»"
                             )
@@ -5727,6 +5779,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             whisper_language = gr.Dropdown(
                                 choices=list(WHISPER_LANGUAGE_CHOICES.keys()),
                                 value=DEFAULT_WHISPER_LANGUAGE,
+                                filterable=False,
                                 label="Язык распознавания Whisper",
                                 info=("ru — русская речь, автоопределение — игры и микс языков, "
                                       "en — английская речь")
@@ -5753,6 +5806,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                         llm_provider = gr.Dropdown(
                             choices=list(LLM_PROVIDERS.keys()),
                             value=DEFAULT_LLM_PROVIDER,
+                            filterable=False,
                             label="Провайдер LLM",
                             info="Groq / Cerebras / OpenRouter — облако, Ollama — локально и без лимитов"
                         )
