@@ -22,7 +22,8 @@ import urllib.request
 import numpy as np
 from bisect import bisect_left, bisect_right
 from moments.scoring import CandidateScorer, PROFILES, DEFAULT_PROFILE
-from moments import output_history
+from moments import output_history, editing
+from moments.subtitle_dictionary import parse_dictionary, corrected_words, prompt_with_dictionary, EXAMPLE_DICTIONARY
 import scipy.io.wavfile as wavfile
 from datetime import datetime
 
@@ -62,9 +63,14 @@ WHISPER_INITIAL_PROMPT = ("CS2, катка, тимейт, хэдшот, будк
                           "стрим, донат.")
 
 
+def _active_dictionary():
+    run = _RUN_CONTEXT.get()
+    return getattr(run, "rules", {})
+
+
 def _prompt_key() -> str:
-    """Short hash of the Whisper initial prompt: another lexicon is another transcript."""
-    return hashlib.sha1(WHISPER_INITIAL_PROMPT.encode("utf-8")).hexdigest()[:8]
+    """Dictionary changes affect ASR context and therefore the analysis cache identity."""
+    return hashlib.sha1(prompt_with_dictionary(WHISPER_INITIAL_PROMPT, _active_dictionary()).encode("utf-8")).hexdigest()[:8]
 # Fingerprint sampling: hashing a multi-GB video fully costs seconds, so we read a few MB
 # evenly spread across the file — an edit in the middle can no longer hide.
 FINGERPRINT_SAMPLE_COUNT = 64
@@ -230,6 +236,35 @@ def _request_content_profile():
         return profile
 
 
+_WORKFLOW_OPTIONS = {}
+_WORKFLOW_LOCK = threading.Lock()
+_REVIEW_JOBS = editing.JobStore()
+_HISTORY_JOBS = editing.JobStore()
+
+
+def _request_session():
+    try:
+        from gradio.context import LocalContext
+        return getattr(LocalContext.request.get(None), "session_hash", None)
+    except (ImportError, AttributeError):
+        return None
+
+
+def prepare_workflow_options(review_enabled, dictionary_text, request: gr.Request):
+    rules = parse_dictionary(dictionary_text)
+    session = getattr(request, "session_hash", None)
+    if not session:
+        return
+    with _WORKFLOW_LOCK:
+        now = time.monotonic()
+        for key in list(_WORKFLOW_OPTIONS):
+            if now - _WORKFLOW_OPTIONS[key]["updated"] > 86400:
+                _WORKFLOW_OPTIONS.pop(key)
+        if len(_WORKFLOW_OPTIONS) >= 256 and session not in _WORKFLOW_OPTIONS:
+            _WORKFLOW_OPTIONS.pop(next(iter(_WORKFLOW_OPTIONS)))
+        _WORKFLOW_OPTIONS[session] = dict(review=bool(review_enabled), rules=rules, updated=now)
+
+
 _RUN_CONTEXT = contextvars.ContextVar("processing_run", default=None)
 _ACTIVE_RUN = None
 _RUN_LOCK = threading.Lock()
@@ -242,6 +277,11 @@ class ProcessingRun:
         self.temp_dirs = []
         self.profile = _request_content_profile()
         self.scorer = None
+        self.session = _request_session()
+        with _WORKFLOW_LOCK:
+            options = _WORKFLOW_OPTIONS.get(self.session, {})
+            self.review = options.get("review", False)
+            self.rules = dict(options.get("rules", {}))
 
     def finish(self):
         self.cancelled.set()
@@ -320,8 +360,13 @@ def _processing_run(fn):
 
 
 def stop_processing():
-    """Cancel the active run without changing the cancellation identity of later runs."""
-    STOP_EVENT.legacy.set()
+    """Cancel the active run without changing the cancellation identity of later runs.
+
+    The legacy event is intentionally NOT set here: Gradio's `cancels=` closes the running
+    generator, and the run-scoped flag is what watchdog threads and FFmpeg helpers read.
+    Setting the global flag used to outlive the run forever and made every later preview
+    probe raise "остановлена пользователем" until the app was restarted.
+    """
     with _RUN_LOCK:
         if _ACTIVE_RUN is not None:
             _ACTIVE_RUN.cancelled.set()
@@ -536,10 +581,11 @@ def analysis_tag(language: str = WHISPER_LANGUAGE) -> str:
 
     One tag per Whisper language, so an "ru" transcript and an "en" one never share a file.
     """
-    key = _language_key(language)
+    key = analysis_signature(language)
     if key not in _ANALYSIS_TAGS:
-        _ANALYSIS_TAGS[key] = hashlib.sha1(
-            analysis_signature(language).encode("utf-8")).hexdigest()[:10]
+        if len(_ANALYSIS_TAGS) >= 256:
+            _ANALYSIS_TAGS.clear()
+        _ANALYSIS_TAGS[key] = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
     return _ANALYSIS_TAGS[key]
 
 
@@ -610,6 +656,40 @@ def save_analysis_cache(fingerprint, start, duration, words, segments,
                 os.remove(tmp_path)
         except OSError:
             pass
+
+
+ORPHAN_TEMP_MAX_AGE_HOURS = 24
+
+
+def cleanup_orphan_run_dirs(base_dir: str, max_age_hours: float = ORPHAN_TEMP_MAX_AGE_HOURS) -> int:
+    """Remove review/history temp dirs a crashed or killed instance left in %TEMP%.
+
+    A normal run removes its own directory in ProcessingRun._cleanup; only a hard kill
+    (Task Manager, power loss, closed console) can strand a multi-GB source copy there.
+    Anything untouched for a day cannot belong to a live instance.
+    """
+    if not base_dir or not os.path.isdir(base_dir):
+        return 0
+    cutoff = time.time() - max_age_hours * 3600
+    removed = 0
+    try:
+        entries = os.listdir(base_dir)
+    except OSError:
+        return 0
+    for name in entries:
+        if not (name.startswith("opus_run_") or name.startswith("history_")):
+            continue
+        path = os.path.join(base_dir, name)
+        try:
+            if not os.path.isdir(path) or os.path.islink(path):
+                continue
+            if os.path.getmtime(path) >= cutoff:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def cleanup_old_files(folder: str, max_age_hours: float = UPLOAD_MAX_AGE_HOURS) -> int:
@@ -1588,6 +1668,24 @@ def isolate_and_copy_video(src_path: str, work_dir: str) -> str:
     ext = os.path.splitext(src_path)[1] or ".mp4"
     dest_path = os.path.join(work_dir, f"source_{uuid.uuid4().hex}{ext}")
 
+    # A hard link is instant, costs no extra bytes on the same volume and still gives the
+    # run an ASCII path of its own: the upload keeps its bytes until the last link is gone,
+    # so deleting the Gradio temp file or this working directory cannot corrupt reading.
+    try:
+        os.link(src_path, dest_path)
+        linked = True
+    except (OSError, NotImplementedError, AttributeError):
+        # different volume, FAT/exFAT, or a filesystem without hard links
+        linked = False
+    if linked:
+        try:
+            if os.path.getsize(dest_path) > 0:
+                return dest_path
+            # never hand a zero-byte alias of src to the copy loop: it would write over src
+            os.remove(dest_path)
+        except OSError:
+            pass
+
     for attempt in range(5):
         cmd = [FFMPEG_BIN, "-y", "-i", src_path, "-c", "copy", dest_path]
         try:
@@ -2039,7 +2137,7 @@ def transcribe_audio(wav_path: str, language: str = WHISPER_LANGUAGE,
     # stream that is most of the audio, and decoding it is what made CPU transcription crawl.
     segments_generator, info = model.transcribe(wav_path, word_timestamps=True,
                                                 language=chosen_language,
-                                                initial_prompt=initial_prompt or None,
+                                                initial_prompt=prompt_with_dictionary(initial_prompt or "", _active_dictionary()) or None,
                                                 vad_filter=True,
                                                 vad_parameters={"min_silence_duration_ms": 500})
     
@@ -2078,6 +2176,41 @@ def score_clip_candidate(words, rms_per_sec, visual_motion_per_sec, start_t, end
     if end_t <= start_t:
         return 0
     return (prepared or _candidate_scorer(words, rms_per_sec, visual_motion_per_sec, time_offset)).score(start_t, end_t)
+
+
+def _word_safe_start(words, target, lowest, highest):
+    """Nearest word boundary to `target` inside [lowest, highest].
+
+    Pause-aligned candidates start on a word end. Padding half a second backwards can
+    land in the middle of the previous word, which makes the clip open on a chopped
+    syllable and shifts the first karaoke subtitle. Snapping to a start/end boundary
+    keeps the padding without cutting speech; the target itself is used when the
+    transcript has no usable words.
+    """
+    if highest < lowest:
+        return target
+    spans = []
+    for word in words:
+        try:
+            start, end = float(word["start"]), float(word["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(start) and math.isfinite(end) and end > start:
+            spans.append((start, end))
+    if not spans:
+        return target
+
+    def cuts_a_word(value):
+        return any(start < value - 1e-8 and value + 1e-8 < end for start, end in spans)
+
+    boundaries = [lowest] if lowest <= highest else []
+    for start, end in spans:
+        for value in (start, end):
+            if lowest <= value <= highest and not cuts_a_word(value):
+                boundaries.append(value)
+    if not boundaries:
+        return max(lowest, min(highest, target))
+    return min(boundaries, key=lambda value: (abs(value - target), value))
 
 
 def find_juicy_clips(words, segments, rms_per_sec, visual_motion_per_sec, total_duration, juicy_threshold=75, target_len=40, max_clips=0, range_min=0.0, range_max=None, time_offset=0.0, *, blocked_intervals=()):
@@ -2138,9 +2271,10 @@ def find_juicy_clips(words, segments, rms_per_sec, visual_motion_per_sec, total_
                 overlap = True
                 break
         if not overlap:
-            padded_start = max(range_min, cand["start"] - PADDING_SEC)
+            padded_start = _word_safe_start(words, cand["start"] - PADDING_SEC,
+                                            range_min, cand["start"])
             padded_end = min(range_max, cand["end"] + CLIP_TAIL_SECONDS)
-            
+
             cand["start"] = padded_start
             cand["end"] = padded_end
             cand["duration"] = padded_end - padded_start
@@ -2603,6 +2737,7 @@ FACE_MODEL_PATH = os.path.join(CURRENT_DIR, "models", "face_detection_yunet_2023
 
 _MEDIA_SIZE_CACHE = {}
 _HAS_AUDIO_CACHE = {}
+_MEDIA_DURATION_CACHE = {}
 _CV2_MODULE = None
 _CV2_CHECKED = False
 _FACE_DETECTOR = None
@@ -2611,10 +2746,26 @@ _FACE_CACHE = {}
 FACE_CACHE_MAX_ENTRIES = 2000
 
 
+def _media_cache_key(path):
+    try:
+        info = os.stat(path)
+        return os.path.normcase(os.path.abspath(path)), info.st_size, info.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _remember_media(cache, key, value):
+    if key is not None:
+        if len(cache) >= 256:
+            cache.pop(next(iter(cache)))
+        cache[key] = value
+
+
 def probe_video_size(path: str):
-    """Returns (width, height) of the first video stream, cached per path."""
-    if path in _MEDIA_SIZE_CACHE:
-        return _MEDIA_SIZE_CACHE[path]
+    """Cache dimensions by file identity, not just a reusable pathname."""
+    key = _media_cache_key(path)
+    if key is not None and key in _MEDIA_SIZE_CACHE:
+        return _MEDIA_SIZE_CACHE[key]
     size = None
     try:
         text = run_subprocess_cancellable(
@@ -2627,14 +2778,15 @@ def probe_video_size(path: str):
         if STOP_EVENT.is_set():
             raise RuntimeError("🛑 Бурмалда остановлена пользователем.")
         size = None
-    _MEDIA_SIZE_CACHE[path] = size
+    _remember_media(_MEDIA_SIZE_CACHE, key, size)
     return size
 
 
 def probe_has_audio(path: str) -> bool:
     """True when the file carries at least one audio stream (cached per path)."""
-    if path in _HAS_AUDIO_CACHE:
-        return _HAS_AUDIO_CACHE[path]
+    key = _media_cache_key(path)
+    if key is not None and key in _HAS_AUDIO_CACHE:
+        return _HAS_AUDIO_CACHE[key]
     has_audio = False
     try:
         text = run_subprocess_cancellable(
@@ -2645,7 +2797,7 @@ def probe_has_audio(path: str) -> bool:
         if STOP_EVENT.is_set():
             raise RuntimeError("🛑 Бурмалда остановлена пользователем.")
         has_audio = False
-    _HAS_AUDIO_CACHE[path] = has_audio
+    _remember_media(_HAS_AUDIO_CACHE, key, has_audio)
     return has_audio
 
 
@@ -2843,7 +2995,15 @@ PREVIEW_BOX_THICKNESS = 5
 
 
 def probe_video_duration(path: str):
-    """Duration in seconds from the container header, or None. Same probe as probe_video_size."""
+    """Duration in seconds from the container header, or None. Cached like probe_video_size.
+
+    The preview panel probes on every "check frame" click, and spawning FFmpeg just to
+    read a header is wasted work when the same file was probed a second ago.
+    """
+    key = _media_cache_key(path)
+    if key is not None and key in _MEDIA_DURATION_CACHE:
+        return _MEDIA_DURATION_CACHE[key]
+    duration = None
     try:
         text = run_subprocess_cancellable(
             [FFMPEG_BIN, "-hide_banner", "-i", path], timeout_seconds=60,
@@ -2851,12 +3011,13 @@ def probe_video_duration(path: str):
         match = re.search(r"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)", text)
         if match:
             hours, minutes, seconds = match.groups()
-            return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+            duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
     except Exception:
         if STOP_EVENT.is_set():
             raise RuntimeError("🛑 Бурмалда остановлена пользователем.")
-        return None
-    return None
+        duration = None
+    _remember_media(_MEDIA_DURATION_CACHE, key, duration)
+    return duration
 
 
 def webcam_preview_geometry(src_size, clip_format="9:16", webcam_pos="Верхний левый угол",
@@ -3060,7 +3221,9 @@ def load_preview_still(video_file, local_path_input, preview_seconds=0, cache=No
         frame = _fit_preview(frame)
         return dict(key=key, frame=frame, source_size=source_size,
                     second=actual, faces={}), ""
-    except (OSError, ValueError, TypeError) as error:
+    except Exception as error:
+        # The preview must never take the whole tab down: a cancelled probe, a locked
+        # file or a decoder failure all become one readable status line.
         return None, "⚠️ Не удалось загрузить стоп-кадр: " + str(error)
 
 
@@ -3519,6 +3682,262 @@ def delete_history_clip(relative, confirmed):
     return status, False, gr.update(value=None), "", [], refresh_history_runs()
 
 
+def _review_session(request):
+    session = getattr(request, "session_hash", None)
+    if not session:
+        raise ValueError("Ревью доступно только из интерфейса.")
+    return session
+
+
+def _review_label(clip):
+    title = (" — " + clip["title"]) if clip.get("title") else ""
+    text = " ".join(str(clip.get("text") or "").split())
+    if len(text) > 140:
+        text = text[:140] + "…"
+    return "%s %s–%s, score %s%s: %s" % (
+        clip["id"], _format_mmss(clip["start"]), _format_mmss(clip["end"]),
+        clip["score"], title, text)
+
+
+def review_choices(job, selected=None):
+    """CheckboxGroup + Dropdown updates; selection survives a shift of any one candidate."""
+    clips = job["clips"]
+    ids = [clip["id"] for clip in clips]
+    selected = [value for value in (selected if selected is not None else ids) if value in ids]
+    choices = [(_review_label(clip), clip["id"]) for clip in clips]
+    return (gr.update(choices=choices, value=selected),
+            gr.update(choices=choices, value=ids[0] if ids else None))
+
+
+PREVIEW_ALLOWED_LIMIT = 8
+_PREVIEW_ALLOWED = []
+
+
+def _allow_preview_source(path):
+    """Allow exactly one source file in Gradio's /file route, not its whole directory.
+
+    launch(allowed_paths=...) is fixed, but the route reads `demo.allowed_paths` on every
+    request, so the review player can stream a typed source without widening the app to
+    every directory the user ever points it at.
+    """
+    allowed = getattr(globals().get("demo"), "allowed_paths", None)
+    if not isinstance(allowed, list) or not path:
+        return False
+    target = os.path.abspath(path)
+    if any(os.path.normcase(os.path.abspath(entry)) == os.path.normcase(target)
+           for entry in allowed):
+        return True
+    allowed.append(target)
+    _PREVIEW_ALLOWED.append(target)
+    while len(_PREVIEW_ALLOWED) > PREVIEW_ALLOWED_LIMIT:
+        stale = _PREVIEW_ALLOWED.pop(0)
+        try:
+            allowed.remove(stale)
+        except ValueError:
+            pass
+    return True
+
+
+def _review_player_html(job, candidate_id=None):
+    """Inline player positioned at the candidate window via the media fragment."""
+    clips = job.get("clips") or []
+    clip = next((item for item in clips if item.get("id") == candidate_id), None)
+    if clip is None and clips:
+        clip = clips[0]
+    path = job.get("source") or job.get("working_video")
+    if not clip or not path or not os.path.isfile(path):
+        return ""
+    try:
+        start = max(0., float(clip["start"]))
+        end = max(start, float(clip["end"]))
+    except (KeyError, TypeError, ValueError):
+        return ""
+    if not _allow_preview_source(path):
+        return ""
+    url = html.escape(_clip_file_url(path), quote=True)
+    return ('<video src="%s#t=%.2f,%.2f" controls preload="metadata" playsinline '
+            'style="width:100%%; max-height:320px; border-radius:8px; '
+            'background:#0f172a;"></video>' % (url, start, end))
+
+
+def review_preview(candidate_id, request: gr.Request):
+    """Dropdown change: preview the selected candidate without touching the job."""
+    try:
+        job = _REVIEW_JOBS.get(_review_session(request))
+    except ValueError:
+        return ""
+    return _review_player_html(job, candidate_id)
+
+
+def show_review(request: gr.Request):
+    """After process_video stopped before FFmpeg: list the prepared candidates."""
+    try:
+        job = _REVIEW_JOBS.get(_review_session(request))
+    except ValueError:
+        return gr.skip(), gr.skip(), gr.skip(), gr.skip()
+    group, current = review_choices(job)
+    return group, current, ("📝 Кандидатов: %d. Отметьте нужные, при необходимости сдвиньте "
+                            "границы и нажмите «Рендерить выбранные»." % len(job["clips"])), \
+        _review_player_html(job, job["clips"][0]["id"] if job["clips"] else None)
+
+
+def shift_review_candidate(candidate_id, selected, edge, delta, request: gr.Request):
+    def change(job):
+        index = next(i for i, clip in enumerate(job["clips"]) if clip["id"] == candidate_id)
+        shifted, note = editing.shifted_clip(job["clips"][index], job["words"], edge, delta,
+                                             job["minimum"], job["maximum"])
+        job["clips"][index] = shifted
+        return job, shifted, note
+
+    try:
+        job, shifted, note = _REVIEW_JOBS.mutate(_review_session(request), change)
+    except StopIteration:
+        return gr.skip(), gr.skip(), "⚠️ Выберите кандидата для сдвига.", gr.skip()
+    except ValueError as error:
+        return gr.skip(), gr.skip(), "⚠️ " + str(error), gr.skip()
+    group, current = review_choices(job, selected)
+    current["value"] = candidate_id
+    return group, current, ("↔ %s: %s–%s. %s Балл не пересчитывается." % (
+        candidate_id, _format_mmss(shifted["start"]), _format_mmss(shifted["end"]), note)), \
+        _review_player_html(job, candidate_id)
+
+
+def review_shift_handler(edge, delta):
+    """Bind one button; the named gr.Request annotation lets Gradio inject the session."""
+    def handler(candidate_id, selected, request: gr.Request):
+        return shift_review_candidate(candidate_id, selected, edge, delta, request)
+    handler.__name__ = "shift_review_%s_%+d" % (edge, delta)
+    return handler
+
+
+def history_shift_handler(edge, delta):
+    def handler(request: gr.Request):
+        return shift_history_clip(edge, delta, request)
+    handler.__name__ = "shift_history_%s_%+d" % (edge, delta)
+    return handler
+
+
+def _exclusive_run(task):
+    """Review and history renders share the queue, Stop and the one-job-at-a-time rule."""
+    @_processing_run
+    def runner():
+        yield from task()
+    return runner()
+
+
+def render_review_selection(selected, clip_format, crop_offset, layout_mode, webcam_pos,
+                            webcam_height_pct, webcam_zoom, webcam_face_center, webcam_offset_x,
+                            webcam_offset_y, subtitle_style, subtitle_font_size, margin_v,
+                            dictionary_text, profile_label, request: gr.Request):
+    try:
+        session = _review_session(request)
+        settings = snapshot_render_settings(
+            clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
+            webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
+            subtitle_font_size, margin_v, dictionary_text, profile_label)
+        job = _REVIEW_JOBS.get(session)
+    except ValueError as error:
+        yield "⚠️ " + html.escape(str(error)), []
+        return
+    # Snapshot the clip dicts: a shift button may mutate job["clips"] while the render
+    # queue wakes up, and the ASS file must describe the same window FFmpeg is cutting.
+    chosen = [dict(clip) for clip in job["clips"] if clip["id"] in set(selected or [])]
+    if not chosen:
+        yield "⚠️ Отметьте хотя бы одного кандидата.", []
+        return
+
+    def task():
+        # the lease keeps the uploaded source alive while FFmpeg reads it
+        with _REVIEW_JOBS.lease(session) as leased:
+            yield from render_prepared_clips(leased, chosen, settings,
+                                             status="📝 Рендер выбранных: %d из %d."
+                                             % (len(chosen), len(leased["clips"])))
+    yield from _exclusive_run(task)
+
+
+def _history_record(relative):
+    return next((record for record in output_history.inventory(_output_root())
+                 if record["relative"] == relative), None)
+
+
+def load_history_edit(relative, source_path, request: gr.Request):
+    """Stage a history clip for edits: words come from the private recipe, never re-ASR."""
+    record = _history_record(relative)
+    if record is None:
+        return "⚠️ Выберите существующий клип из истории."
+    if record.get("start") is None or record.get("end") is None:
+        return "⚠️ У этого клипа нет таймкодов (старый MP4 без метаданных)."
+    try:
+        recipe = editing.load_recipe(_recipe_dir(), record.get("recipe"))
+    except (OSError, ValueError) as error:
+        return "⚠️ Перерендер недоступен: %s" % error
+    typed = str(source_path or "").strip().strip('"')
+    source = os.path.abspath(typed) if typed else recipe["source"]
+    if not os.path.isfile(source):
+        return ("⚠️ Исходник не найден: %s. Укажите его текущий путь в поле "
+                "«Исходник для перерендера»." % os.path.basename(recipe["source"]))
+    if os.path.normcase(os.path.realpath(source)) == os.path.normcase(os.path.realpath(record["path"])):
+        return "⚠️ Это готовый клип, а не исходник. Укажите исходную запись стрима."
+    if source_fingerprint(source) != recipe["fingerprint"]:
+        return "⚠️ Файл не совпадает с исходником этого клипа (другой отпечаток содержимого)."
+    clip = dict(id="h1", start=record["start"], end=record["end"],
+                duration=record["end"] - record["start"],
+                score=record["score"] if record["score"] is not None else 0,
+                title=record.get("title", ""))
+    clip["text"] = _speech_text(recipe["words"], clip["start"], clip["end"])
+    job = dict(source=source, working_video=source, temp_dir=tempfile.mkdtemp(prefix="history_"),
+               owns_temp=True, words=recipe["words"], fingerprint=recipe["fingerprint"],
+               recipe_id=record["recipe"], minimum=recipe["minimum"], maximum=recipe["maximum"],
+               clips=[clip], mode=record.get("mode") or "history",
+               profile=record.get("profile") or DEFAULT_PROFILE)
+    try:
+        _HISTORY_JOBS.put(_review_session(request), job)
+    except ValueError as error:
+        shutil.rmtree(job["temp_dir"], ignore_errors=True)
+        return "⚠️ " + str(error)
+    return "✂️ Готово к правке: %s–%s. %s" % (_format_mmss(clip["start"]),
+                                             _format_mmss(clip["end"]), clip["text"][:160])
+
+
+def shift_history_clip(edge, delta, request: gr.Request):
+    def change(job):
+        shifted, note = editing.shifted_clip(job["clips"][0], job["words"], edge, delta,
+                                             job["minimum"], job["maximum"])
+        job["clips"][0] = shifted
+        return shifted, note
+
+    try:
+        shifted, note = _HISTORY_JOBS.mutate(_review_session(request), change)
+    except ValueError as error:
+        if str(error).startswith("Этот набор сейчас рендерится"):
+            return "⚠️ " + str(error)
+        return "⚠️ %s Сначала нажмите «Загрузить для правки»." % error
+    return "↔ %s–%s. %s Исходный MP4 не изменится: будет создан новый файл." % (
+        _format_mmss(shifted["start"]), _format_mmss(shifted["end"]), note)
+
+
+def rerender_history_clip(clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
+                          webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
+                          subtitle_style, subtitle_font_size, margin_v, dictionary_text,
+                          profile_label, request: gr.Request):
+    try:
+        session = _review_session(request)
+        settings = snapshot_render_settings(
+            clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
+            webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
+            subtitle_font_size, margin_v, dictionary_text, profile_label)
+        _HISTORY_JOBS.get(session)
+    except ValueError as error:
+        yield "⚠️ %s Сначала нажмите «Загрузить для правки»." % html.escape(str(error)), []
+        return
+
+    def task():
+        with _HISTORY_JOBS.lease(session) as job:
+            yield from render_prepared_clips(job, [dict(clip) for clip in job["clips"]], settings,
+                                             status="🔄 Перерендер из истории с текущими настройками.")
+    yield from _exclusive_run(task)
+
+
 def _group_subtitle_phrases(words, max_chars, max_duration=4.0):
     """Splits words into phrases of at most two lines, breaking on punctuation or duration."""
     phrases = []
@@ -3564,6 +3983,15 @@ def _wrap_phrase_lines(words, max_chars):
     return [list(words[:best_split]), list(words[best_split:])]
 
 
+def _ass_escape_text(text):
+    """Escape ASS service characters so Whisper cannot inject override blocks.
+
+    `{...}` is an override block (its text is swallowed) and `\\N`, `\\n`, `\\h` are line
+    commands; `\\` itself is escaped first so the added backslashes are literal too.
+    """
+    return str(text).replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+
+
 def _render_karaoke_text(lines, accent_index, preset):
     """ASS text where only the currently spoken word is accent-coloured and pops."""
     counter = 0
@@ -3571,7 +3999,7 @@ def _render_karaoke_text(lines, accent_index, preset):
     for line in lines:
         parts = []
         for word in line:
-            text = word["word"].upper()
+            text = _ass_escape_text(word["word"].upper())
             if counter == accent_index:
                 pop = "\\fscx112\\fscy112\\t(0,110,\\fscx100\\fscy100)" if preset["pop"] else ""
                 parts.append("{\\1c%s%s}%s{\\1c%s}" % (preset["accent"], pop, text, preset["primary"]))
@@ -3587,7 +4015,8 @@ def create_ass_subtitles(words, start_t, end_t, output_ass_path, margin_v=420, t
     """Builds a karaoke ASS file: 1-2 short lines per phrase, the spoken word highlighted."""
     preset = SUBTITLE_PRESETS.get(style_name) or SUBTITLE_PRESETS[DEFAULT_SUBTITLE_STYLE]
 
-    clip_words = [w for w in words if w["end"] > start_t and w["start"] < end_t]
+    clip_words = corrected_words([w for w in words if w["end"] > start_t and w["start"] < end_t],
+                                 _active_dictionary())
 
     scale_factor = target_h / 1920.0
     base_font_size = float(font_size) if font_size else 68.0
@@ -3918,6 +4347,96 @@ def run_with_heartbeat(task, make_banner, interval=5.0):
             thread.join(timeout=0.2)
 
 
+def _recipe_dir():
+    return os.path.join(CACHE_DIR, "editing")
+
+
+def snapshot_render_settings(clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
+                             webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
+                             subtitle_style, subtitle_font_size, margin_v, dictionary_text, profile_label):
+    settings = _normalise_preset(dict(zip(PRESET_FIELDS, [
+        clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
+        webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size, margin_v])))
+    settings["rules"] = parse_dictionary(dictionary_text)
+    settings["profile"] = CONTENT_PROFILE_LABELS.get(profile_label, DEFAULT_PROFILE)
+    return settings
+
+
+def render_prepared_clips(job, clips, settings, progress=None, status=""):
+    """One export implementation for automatic, reviewed and history jobs. No ASR/LLM."""
+    progress = progress or (lambda *args, **kwargs: None)
+    run = _RUN_CONTEXT.get()
+    if run is not None:
+        run.rules = dict(settings.get("rules", run.rules))
+    output_dir = _output_root()
+    os.makedirs(output_dir, exist_ok=True)
+    results, failures = [], []
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:8]
+    clip_format = settings["clip_format"]
+    target_w, target_h = FORMAT_RESOLUTIONS.get(clip_format, (1080, 1920))
+    def files():
+        return [result["path"] for result in results if result["path"].startswith(output_dir)]
+    def feed():
+        return create_clips_feed_html(results, clip_format=clip_format, status=status)
+    yield render_step_status(4, PROCESS_STEPS, "🎬", "Найдено %d клипов, рендер клипа 1/%d"
+                             % (len(clips), len(clips)), "Цельные отрезки, субтитры, нормализация.", 65), files()
+    for index, clip in enumerate(clips, 1):
+        if STOP_EVENT.is_set():
+            break
+        yield render_step_status(4, PROCESS_STEPS, "🎬", "Рендер клипа %d/%d (score %s)"
+                                 % (index, len(clips), clip["score"]),
+                                 "Кадр %.1f–%.1f с." % (clip["start"], clip["end"]),
+                                 65. + 33. * (index - 1) / max(1, len(clips))), files()
+        def clip_progress(fraction, index=index):
+            progress(min(.95, .6 + .35 * (index - 1 + fraction) / max(1, len(clips))),
+                     desc="Рендер клипа %d/%d — %d%%" % (index, len(clips), fraction * 100))
+        clip_progress(0.)
+        try:
+            # millisecond rounding of shifted edges must not reject a clip on its own bound
+            if not (job["minimum"] - 1e-3 <= clip["start"] < clip["end"] <= job["maximum"] + 1e-3):
+                raise ValueError("Границы клипа вышли за разрешённый интервал.")
+            ass_file = os.path.join(job["temp_dir"], "clip_%s.ass" % uuid.uuid4().hex)
+            create_ass_subtitles(words=job["words"], start_t=clip["start"], end_t=clip["end"],
+                                 output_ass_path=ass_file, margin_v=settings["margin_v"],
+                                 target_w=target_w, target_h=target_h,
+                                 style_name=settings["subtitle_style"], font_size=settings["subtitle_font_size"])
+            prefix = "clip_%d_score%s" % (index, clip["score"])
+            title = _ascii_slug(clip.get("title", ""))
+            if title:
+                prefix += "_" + title
+            output = get_unique_output_path(output_dir, prefix=prefix, extension=".mp4")
+            geometry = {key: settings[key] for key in (
+                "clip_format", "crop_offset", "layout_mode", "webcam_pos", "webcam_height_pct",
+                "webcam_zoom", "webcam_offset_x", "webcam_offset_y", "webcam_face_center")}
+            render_clip_ffmpeg(video_path=job["working_video"], start_t=clip["start"], end_t=clip["end"],
+                               ass_path=ass_file, output_mp4=output, progress_cb=clip_progress, **geometry)
+            result = dict(path=output, score=clip["score"], index=index,
+                          duration=round(clip["end"] - clip["start"], 1), title=clip.get("title", ""),
+                          start=clip["start"], end=clip["end"], format=clip_format,
+                          mode=job["mode"], profile=settings.get("profile", job["profile"]))
+            results.append(result)
+            try:
+                if os.path.isfile(output) and job.get("fingerprint"):
+                    if not job.get("recipe_id"):
+                        job["recipe_id"] = editing.save_recipe(_recipe_dir(), job)
+                    result["recipe"] = job["recipe_id"]
+                output_history.save_run(output_dir, run_id, job["source"], results)
+            except (OSError, ValueError) as error:
+                status += " История/рецепт не сохранены: " + html.escape(str(error))
+            yield feed(), files()
+        except Exception as error:
+            if STOP_EVENT.is_set() or "остановлена пользователем" in str(error):
+                break
+            failures.append("Клип %d: %s" % (index, error))
+            yield html.escape(failures[-1]) + "<br>" + feed(), files()
+    final = "🛑 Бурмалда остановлена пользователем." if STOP_EVENT.is_set() else "Готово!"
+    status += " %s Экспортировано: %d; ошибок: %d." % (final, len(results), len(failures))
+    if failures:
+        status += "<br>" + "<br>".join(html.escape(error) for error in failures)
+    progress(1., desc=final)
+    yield feed(), files()
+
+
 @_processing_run
 def process_video(
     video_file,
@@ -4088,6 +4607,12 @@ def process_video(
             save_analysis_cache(fingerprint, extract_start, extract_duration,
                                 words, segments, rms_per_sec, visual_motion_per_sec, duration,
                                 language=language)
+            # The WAV is only an intermediate for RMS/Whisper. A review job keeps its
+            # temp_dir for up to an hour, and 115 MB per hour of audio adds up fast.
+            try:
+                os.remove(temp_wav)
+            except OSError:
+                pass
         else:
             words, segments, rms_per_sec, visual_motion_per_sec, duration = cached
             yield emit_step(2, "🎙", "Анализ восстановлен из кэша",
@@ -4352,104 +4877,26 @@ def process_video(
                 "в заданном диапазоне. Попробуйте снизить порог или изменить интервал."), []
             return
 
-        # Step 5: Render Clips with Unique Filenames inside output/ directory ONLY
-        total_found = len(clips_meta)
-        target_w, target_h = FORMAT_RESOLUTIONS.get(clip_format, (1080, 1920))
-
-        yield emit_step(4, "🎬", "Найдено %d клипов, рендер клипа 1/%d"
-                        % (total_found, total_found),
-                        "Кроп по лицам, субтитры, нормализация звука.", 65)
-
-        for idx, clip_info in enumerate(clips_meta, start=1):
-            if STOP_EVENT.is_set():
-                break
-
-            yield emit_step(4, "🎬", "Рендер клипа %d/%d (score %s)"
-                            % (idx, total_found, clip_info["score"]),
-                            "Кадр %.1f–%.1f с." % (clip_info["start"], clip_info["end"]),
-                            65.0 + 33.0 * (idx - 1) / max(1, total_found))
-
-            def clip_progress(fraction, idx=idx, total=total_found, score=clip_info["score"]):
-                done = (idx - 1 + max(0.0, min(1.0, fraction))) / max(1, total)
-                progress(min(0.95, 0.6 + 0.35 * done),
-                         desc=f"Рендер клипа {idx}/{total} (Score: {score}) — {int(fraction * 100)}%")
-
-            clip_progress(0.0)
-
-            ass_file = os.path.join(temp_dir, f"clip_{idx}.ass")
-            # the clip is one continuous take: subtitles ride the same timeline as the frame
-            rendered_duration = clip_info["duration"]
-
-            create_ass_subtitles(
-                words=words,
-                start_t=clip_info["start"],
-                end_t=clip_info["end"],
-                output_ass_path=ass_file,
-                margin_v=margin_v,
-                target_w=target_w,
-                target_h=target_h,
-                style_name=subtitle_style,
-                font_size=subtitle_font_size
-            )
-
-            prefix = f"clip_{idx}_score{clip_info['score']}"
-            if clip_info.get("title"):
-                title_slug = _ascii_slug(clip_info["title"])
-                if title_slug:
-                    prefix += f"_{title_slug}"
-            out_path = get_unique_output_path(output_dir, prefix=prefix, extension=".mp4")
-
-            try:
-                render_clip_ffmpeg(
-                    video_path=working_video,
-                    start_t=clip_info["start"],
-                    end_t=clip_info["end"],
-                    ass_path=ass_file,
-                    output_mp4=out_path,
-                    clip_format=clip_format,
-                    crop_offset=crop_offset,
-                    layout_mode=layout_mode,
-                    webcam_pos=webcam_pos,
-                    webcam_height_pct=webcam_height_pct,
-                    webcam_zoom=webcam_zoom,
-                    webcam_offset_x=webcam_offset_x,
-                    webcam_offset_y=webcam_offset_y,
-                    webcam_face_center=webcam_face_center,
-                    progress_cb=clip_progress
-                )
-
-                results.append({
-                    "path": out_path,
-                    "score": clip_info["score"],
-                    "index": idx,
-                    "duration": round(rendered_duration, 1),
-                    "title": clip_info.get("title", ""),
-                    "start": clip_info["start"], "end": clip_info["end"],
-                    "format": clip_format, "mode": "llm" if llm_ok else "math",
-                    "profile": getattr(run, "profile", DEFAULT_PROFILE),
-                })
-                try:
-                    output_history.save_run(output_dir, history_run_id, raw_path, results)
-                except (OSError, ValueError) as error:
-                    llm_status += " История не сохранена: " + html.escape(str(error))
-
-                # Push the finished clip into the feed immediately (live progress)
-                yield build_feed(results), collect_files(results)
-            except Exception as error:
-                if STOP_EVENT.is_set() or "Бурмалда остановлена" in str(error):
-                    break
-                render_failures.append("Клип %d: %s" % (idx, error))
-                yield (html.escape(render_failures[-1]) + "<br>" + build_feed(results),
-                       collect_files(results))
-
-        status_prefix = "🛑 Бурмалда остановлена пользователем." if STOP_EVENT.is_set() else "Готово!"
-        progress(1.0, desc=status_prefix)
-        llm_status += (" " + status_prefix + " Экспортировано: %d; ошибок: %d."
-                       % (len(results), len(render_failures)))
-        if render_failures:
-            llm_status += "<br>" + "<br>".join(html.escape(error) for error in render_failures)
-
-        yield build_feed(results), collect_files(results)
+        settings = {key: value for key, value in zip(PRESET_FIELDS, [
+            clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
+            webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size, margin_v])}
+        settings["rules"] = dict(getattr(run, "rules", {}))
+        settings["profile"] = getattr(run, "profile", DEFAULT_PROFILE)
+        job = dict(source=raw_path, working_video=working_video, temp_dir=temp_dir, words=words,
+                   fingerprint=fingerprint, minimum=range_min_limit, maximum=effective_duration,
+                   clips=[dict(clip) for clip in clips_meta], settings=settings,
+                   mode="llm" if llm_ok else "math", profile=settings["profile"])
+        for number, clip in enumerate(job["clips"], 1):
+            clip["id"] = "c%d" % number
+            clip["text"] = _speech_text(words, clip["start"], clip["end"]) or clip.get("text", "(нет распознанных слов)")
+        if run is not None and run.review:
+            job["owns_temp"] = True
+            _REVIEW_JOBS.put(run.session, job)
+            run.temp_dirs.remove(temp_dir)
+            yield ("<!--bc:review-ready-->📝 Отбор завершён: %d кандидатов. "
+                   "Выберите клипы и нажмите «Рендерить выбранные»." % len(clips_meta)), []
+            return
+        yield from render_prepared_clips(job, job["clips"], settings, progress, llm_status)
 
     except PermissionError as pe:
         yield f"⚠️ Файл заблокирован операционной системой: {str(pe)}. Попробуйте ещё раз через секунду.", []
@@ -4818,6 +5265,19 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             placeholder="600 или 15:00",
                             info="Необязательно"
                         )
+                    review_enabled = gr.Checkbox(
+                        value=False,
+                        label="Ревью кандидатов перед рендером",
+                        info="После отбора пайплайн остановится до FFmpeg: вы выберете клипы сами"
+                    )
+                    dictionary_text = gr.Textbox(
+                        value="",
+                        lines=4,
+                        label="Словарь замен для субтитров",
+                        placeholder=EXAMPLE_DICTIONARY,
+                        info=("По строке «ошибка -> исправление». Меняет только текст субтитров; "
+                              "исправления подмешиваются в подсказку Whisper (новый анализ)")
+                    )
 
                 with gr.Tab("🤖 Нейросеть (LLM)"):
                     llm_provider = gr.Dropdown(
@@ -4868,6 +5328,22 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             folder_status = gr.Markdown("", elem_classes=["preset-status"])
             file_output = gr.Files(label="Файлы для скачивания", visible=True)
             with gr.Group():
+                gr.Markdown("### 📝 Ревью кандидатов")
+                review_status = gr.Markdown("Включите «Ревью кандидатов перед рендером» во вкладке нарезки.",
+                                            elem_classes=["preset-status"])
+                review_selection = gr.CheckboxGroup(choices=[], value=[],
+                                                    label="Кандидаты для рендера")
+                review_current = gr.Dropdown(choices=[], value=None,
+                                             label="Кандидат для сдвига границ")
+                review_player = gr.HTML(value="")
+                review_shift_buttons = []
+                for edge, title in (("start", "Начало"), ("end", "Конец")):
+                    with gr.Row():
+                        for delta in (-2, -1, 1, 2):
+                            review_shift_buttons.append((edge, delta, gr.Button(
+                                "%s %+dс" % (title, delta), size="sm")))
+                review_render = gr.Button("🎬 Рендерить выбранные", variant="primary")
+            with gr.Group():
                 gr.Markdown("### 📚 История output")
                 history_refresh = gr.Button("🔄 Обновить историю", size="sm")
                 history_runs = gr.Dropdown(choices=[], value=None, label="Запуск из истории")
@@ -4878,12 +5354,30 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                 history_confirm = gr.Checkbox(value=False, label="Подтверждаю удаление выбранного MP4")
                 history_delete = gr.Button("🗑 Удалить выбранный клип", size="sm", variant="stop")
                 history_status = gr.Markdown("", elem_classes=["preset-status"])
+                history_source = gr.Textbox(value="", label="Исходник для перерендера",
+                                            placeholder=r"C:\Video\запись.mp4",
+                                            info="Пусто — путь из рецепта; укажите, если файл переместили")
+                history_edit_load = gr.Button("✂️ Загрузить для правки", size="sm")
+                history_shift_buttons = []
+                for edge, title in (("start", "Начало"), ("end", "Конец")):
+                    with gr.Row():
+                        for delta in (-2, -1, 1, 2):
+                            history_shift_buttons.append((edge, delta, gr.Button(
+                                "%s %+dс" % (title, delta), size="sm")))
+                history_rerender = gr.Button("🔄 Перерендерить с текущими настройками",
+                                             variant="primary")
+                history_edit_status = gr.Markdown("", elem_classes=["preset-status"])
 
     profile_event = cut_btn.click(
         fn=prepare_content_profile,
         inputs=[content_profile], outputs=[], queue=True  # stop_btn cancels it: Gradio 6 refuses queue=False here
     )
-    cut_event = profile_event.success(
+    # an invalid dictionary raises here, so .success never starts the analysis
+    workflow_event = profile_event.success(
+        fn=prepare_workflow_options,
+        inputs=[review_enabled, dictionary_text], outputs=[], queue=True
+    )
+    cut_event = workflow_event.success(
         fn=process_video,
         inputs=[
             video_input,
@@ -4917,11 +5411,35 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
     pipeline_payload.change(fn=split_pipeline_payload, inputs=[pipeline_payload],
                             outputs=[pipeline_status, clips_feed], queue=False)
 
+    # every setting a render reads, in the order render_review_selection expects them
+    render_settings = [clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
+                       webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
+                       subtitle_style, subtitle_font_size, margin_v, dictionary_text,
+                       content_profile]
+    cut_event.then(fn=show_review,
+                   outputs=[review_selection, review_current, review_status, review_player])
+    review_current.change(fn=review_preview, inputs=[review_current], outputs=[review_player],
+                          queue=False)
+    for edge, delta, button in review_shift_buttons:
+        button.click(fn=review_shift_handler(edge, delta),
+                     inputs=[review_current, review_selection],
+                     outputs=[review_selection, review_current, review_status, review_player])
+    review_event = review_render.click(fn=render_review_selection,
+                                       inputs=[review_selection] + render_settings,
+                                       outputs=[pipeline_payload, file_output])
+    history_edit_load.click(fn=load_history_edit, inputs=[history_selection, history_source],
+                            outputs=[history_edit_status])
+    for edge, delta, button in history_shift_buttons:
+        button.click(fn=history_shift_handler(edge, delta), outputs=[history_edit_status])
+    rerender_event = history_rerender.click(fn=rerender_history_clip, inputs=render_settings,
+                                            outputs=[pipeline_payload, file_output])
+
     stop_btn.click(
         fn=stop_processing,
         inputs=[],
         outputs=[],
-        cancels=[profile_event, cut_event]
+        cancels=[profile_event, workflow_event, cut_event, review_event, rerender_event],
+        queue=True
     )
 
     preset_save_btn.click(
@@ -5003,8 +5521,9 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
     history_refresh.click(fn=refresh_output_history, inputs=[history_runs],
                           outputs=[history_runs, history_status])
     demo.load(fn=refresh_output_history, outputs=[history_runs, history_status])
-    cut_event.then(fn=refresh_output_history, inputs=[history_runs],
-                   outputs=[history_runs, history_status])
+    for finished in (cut_event, review_event, rerender_event):
+        finished.then(fn=refresh_output_history, inputs=[history_runs],
+                      outputs=[history_runs, history_status])
     history_runs.change(fn=history_clip_choices, inputs=[history_runs], outputs=[history_selection])
     history_selection.change(fn=show_history_clip, inputs=[history_selection],
                              outputs=[history_preview, history_files])
@@ -5081,6 +5600,10 @@ if __name__ == "__main__":
     removed_cache = cleanup_old_files(CACHE_DIR, CACHE_MAX_AGE_DAYS * 24)
     if removed_cache:
         print(f"Убрано старых файлов из .cache: {removed_cache}")
+
+    removed_orphans = cleanup_orphan_run_dirs(tempfile.gettempdir())
+    if removed_orphans:
+        print(f"Убрано осиротевших временных папок: {removed_orphans}")
 
     # One job at a time: two parallel renders on a long stream fight for the CPU and
     # memory, which is exactly when the page starts timing out.

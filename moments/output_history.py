@@ -44,6 +44,10 @@ def _finite(value):
 def _clip_metadata(clip):
     result = {key: str(clip.get(key) or "")[:200]
               for key in ("title", "format", "mode", "profile")}
+    # opaque id of the private render recipe; anything else would expose cache paths
+    recipe = clip.get("recipe")
+    result["recipe"] = recipe if isinstance(recipe, str) and len(recipe) == 32 \
+        and all(ch in "0123456789abcdef" for ch in recipe) else ""
     for key in ("score", "start", "end", "duration", "index"):
         value = clip.get(key)
         result[key] = value if _finite(value) else None
