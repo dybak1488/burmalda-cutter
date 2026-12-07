@@ -201,6 +201,14 @@ FORMAT_RESOLUTIONS = {
 # plain crop, whatever layout_mode says.
 WIDE_FORMATS = ("1:1", "16:9")
 
+# Layout modes. The blur-square mode is 9:16-only: a blurred full-height backdrop,
+# the webcam on top and a centred 1:1 game square right under it.
+LAYOUT_PLAIN = "Обычный кроп"
+LAYOUT_WEBCAM_TOP = "Вебка сверху"
+LAYOUT_WEBCAM_SQUARE_BLUR = "Вебка сверху + 1:1 (блюр)"
+LAYOUT_BLUR_SIGMA = 25
+LAYOUT_BLUR_BRIGHTNESS = -0.08
+
 _PROFILE_SESSIONS = {}
 _PROFILE_LOCK = threading.Lock()
 CONTENT_PROFILE_LABELS = {value["label"]: key for key, value in PROFILES.items()}
@@ -3272,6 +3280,26 @@ def _still_crop(frame, aspect, offset="Центр"):
     return frame[y:y + max(1, crop_h), x:x + max(1, crop_w)]
 
 
+def _center_square(frame):
+    """Largest centred square of the source, matching the FFmpeg min(iw,ih) crop."""
+    height, width = frame.shape[:2]
+    size = min(width, height)
+    x, y = (width - size) // 2, (height - size) // 2
+    return frame[y:y + max(1, size), x:x + max(1, size)]
+
+
+def _blur_rgb(frame, radius):
+    from PIL import Image, ImageFilter
+    return np.asarray(Image.fromarray(frame).filter(
+        ImageFilter.GaussianBlur(radius=max(0.1, radius))))
+
+
+def _darken_rgb(frame, amount):
+    """Mirror of FFmpeg eq=brightness: subtract the same fraction of full scale."""
+    shift = int(round(255 * abs(float(amount))))
+    return np.clip(frame.astype(np.int16) - shift, 0, 255).astype(np.uint8)
+
+
 def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кроп", crop_offset="Центр",
                    webcam_pos="Верхний левый угол", webcam_height_pct=30., webcam_zoom=1.35,
                    webcam_offset_x=0., webcam_offset_y=0., webcam_face_center=False, margin_v=420):
@@ -3282,7 +3310,9 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
     src = cache["source_size"]
     target_w, target_h = FORMAT_RESOLUTIONS.get(clip_format, (1080, 1920))
     sx, sy = frame.shape[1] / src[0], frame.shape[0] / src[1]
-    use_webcam = layout_mode == "Вебка сверху" and clip_format not in WIDE_FORMATS
+    blur_square = layout_mode == LAYOUT_WEBCAM_SQUARE_BLUR and clip_format not in WIDE_FORMATS
+    use_webcam = (layout_mode in (LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR)
+                  and clip_format not in WIDE_FORMATS)
     zone, box = webcam_preview_geometry(src, clip_format, webcam_pos, webcam_height_pct,
                                         webcam_zoom, webcam_offset_x, webcam_offset_y)
     face = _preview_face(cache, zone) if use_webcam and webcam_face_center else None
@@ -3298,7 +3328,22 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
                                  (face[0] * sx, face[1] * sy) if face else None)
     height = 480
     width = max(1, round(height * target_w / target_h))
-    if use_webcam:
+    if use_webcam and blur_square:
+        cam_h = max(1, round(height * webcam_block_height(target_h, webcam_height_pct) / target_h))
+        seam = max(1, round(height * SEPARATOR_HEIGHT / target_h))
+        backdrop = _resize_rgb(_still_crop(frame, target_w / target_h), width, height)
+        backdrop = _darken_rgb(_blur_rgb(backdrop, max(1, round(25 * height / target_h))),
+                                abs(LAYOUT_BLUR_BRIGHTNESS))
+        composition = backdrop.copy()
+        x, y, w, h = scaled(box)
+        camera = _resize_rgb(frame[y:y+h, x:x+w], width, cam_h)
+        composition[0:cam_h, 0:width] = camera
+        main_size = max(1, min(width, height - cam_h - seam))
+        square = _resize_rgb(_center_square(frame), main_size, main_size)
+        left = (width - main_size) // 2
+        composition[cam_h + seam:cam_h + seam + main_size,
+                    left:left + main_size] = square
+    elif use_webcam:
         cam_h = max(1, round(height * webcam_block_height(target_h, webcam_height_pct) / target_h))
         seam = max(1, round(height * SEPARATOR_HEIGHT / target_h))
         main_h = max(1, height - cam_h - seam)
@@ -3324,6 +3369,8 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
              "статическая схема; голубая рамка — safe-zone, не точный ASS/трекинг"]
     if use_webcam:
         notes.append("вебка сверху; рамка наведена на лицо" if face else "вебка сверху; рамка по смещениям")
+        if blur_square:
+            notes.append("1:1 (блюр): квадрат игры под вебкой, низ — размытый фон")
     else:
         notes.append("вебка сверху отключена для этой компоновки/кадра")
     if webcam_face_center and face is None:
@@ -3414,7 +3461,7 @@ def _normalise_preset(values) -> dict:
     choices = {
         "clip_format": set(FORMAT_RESOLUTIONS),
         "crop_offset": {"Авто-трекинг", "Центр", "Левее", "Правее"},
-        "layout_mode": {"Обычный кроп", "Вебка сверху"},
+        "layout_mode": {LAYOUT_PLAIN, LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR},
         "webcam_pos": {"Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
                        "Нижний правый угол", "По центру слева", "По центру справа"},
         "subtitle_style": set(SUBTITLE_PRESETS),
@@ -4119,6 +4166,33 @@ def build_loudnorm_filter(measured) -> str:
             ":linear=true:print_format=none")
 
 
+def _webcam_crop_filter(src_size, webcam_pos, target_w, webcam_h, webcam_zoom,
+                        webcam_offset_x, webcam_offset_y, face_point):
+    """[0:v] -> [webcam] chain shared by the stacked and blur-square layouts."""
+    cam_ar = target_w / float(max(1, webcam_h))
+    crop = webcam_crop_box(src_size, webcam_pos, target_w, webcam_h,
+                           webcam_zoom, webcam_offset_x, webcam_offset_y, face_point)
+    if crop:
+        cam_x, cam_y, cam_w, cam_h = crop
+        return (f"[0:v]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},"
+                f"scale={target_w}:{webcam_h},setsar=1[webcam]")
+    # fallback when the source resolution could not be probed
+    if webcam_pos == "Верхний правый угол":
+        cam_x_expr, cam_y_expr = "iw-ow", "0"
+    elif webcam_pos == "Нижний левый угол":
+        cam_x_expr, cam_y_expr = "0", "ih-oh"
+    elif webcam_pos == "Нижний правый угол":
+        cam_x_expr, cam_y_expr = "iw-ow", "ih-oh"
+    elif "центр" in webcam_pos.lower():
+        cam_x_expr = "0" if "лев" in webcam_pos.lower() else "iw-ow"
+        cam_y_expr = "(ih-oh)/2"
+    else:  # Upper Left
+        cam_x_expr, cam_y_expr = "0", "0"
+    return (f"[0:v]crop=w='min(iw*{WEBCAM_BASE_FRACTION}, ih*{WEBCAM_BASE_FRACTION}*{cam_ar:.4f})':"
+            f"h='min(ih*{WEBCAM_BASE_FRACTION}, iw*{WEBCAM_BASE_FRACTION}/{cam_ar:.4f})':"
+            f"x='{cam_x_expr}':y='{cam_y_expr}',scale={target_w}:{webcam_h},setsar=1[webcam]")
+
+
 def render_clip_ffmpeg(
     video_path: str,
     start_t: float,
@@ -4151,7 +4225,10 @@ def render_clip_ffmpeg(
 
     # 1:1 and 16:9 keep the streamer inside the picture already: stacking the webcam on
     # top would show the same face twice, so these formats always fall back to a crop.
-    use_webcam_layout = (layout_mode == "Вебка сверху" and clip_format not in WIDE_FORMATS)
+    blur_square_layout = (layout_mode == LAYOUT_WEBCAM_SQUARE_BLUR
+                          and clip_format not in WIDE_FORMATS)
+    use_webcam_layout = (layout_mode in (LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR)
+                         and clip_format not in WIDE_FORMATS)
     src_size = None
     face_point = None
     webcam_h = webcam_block_height(target_h, webcam_height_pct)
@@ -4181,41 +4258,47 @@ def render_clip_ffmpeg(
     else:
         x_expr = "(iw-ow)/2"
 
-    if use_webcam_layout:
+    if use_webcam_layout and blur_square_layout:
+        # Full-height blurred backdrop with the webcam on top and a centred 1:1 game
+        # square below it; the remaining blurred strip is the subtitle safe area.
+        main_size = min(target_w, target_h - webcam_h - SEPARATOR_HEIGHT)
+        main_size = max(2, main_size - main_size % 2)
+        webcam_crop = _webcam_crop_filter(src_size, webcam_pos, target_w, webcam_h,
+                                          webcam_zoom, webcam_offset_x, webcam_offset_y,
+                                          face_point)
+        background = (f"[0:v]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
+                      f"crop={target_w}:{target_h},gblur=sigma={LAYOUT_BLUR_SIGMA},"
+                      f"eq=brightness={LAYOUT_BLUR_BRIGHTNESS},setsar=1[bg]")
+        main_crop = (f"[0:v]crop=w='min(iw,ih)':h='min(iw,ih)'"
+                     f":x='(iw-ow)/2':y='(ih-oh)/2',"
+                     f"scale={main_size}:{main_size},setsar=1[main]")
+        compose = (f"[bg][webcam]overlay=0:0[withcam];"
+                   f"[withcam][main]overlay=0:{webcam_h + SEPARATOR_HEIGHT}[comp];"
+                   f"[comp]subtitles='{escaped_ass}'[v]")
+
+        filter_complex_str = ";".join((webcam_crop, background, main_crop, compose))
+
+        cmd = [
+            FFMPEG_BIN, "-y",
+            "-ss", f"{start_t:.3f}",
+            "-to", f"{end_t:.3f}",
+            "-i", video_path,
+            "-filter_complex", filter_complex_str,
+            "-map", "[v]",
+            "-map", "0:a:0?",
+        ] + encode_tail
+    elif use_webcam_layout:
         main_h = target_h - webcam_h - SEPARATOR_HEIGHT
-        
-        cam_ar = target_w / float(webcam_h)
+
         main_ar = target_w / float(main_h)
 
-        video_in_webcam, video_in_main = "[0:v]", "[0:v]"
-
-        crop = webcam_crop_box(src_size, webcam_pos, target_w, webcam_h,
-                               webcam_zoom, webcam_offset_x, webcam_offset_y, face_point)
-
-        if crop:
-            cam_x, cam_y, cam_w, cam_h = crop
-            webcam_crop = (f"{video_in_webcam}crop={cam_w}:{cam_h}:{cam_x}:{cam_y},"
-                           f"scale={target_w}:{webcam_h},setsar=1[webcam]")
-        else:
-            # fallback when the source resolution could not be probed
-            if webcam_pos == "Верхний правый угол":
-                cam_x_expr, cam_y_expr = "iw-ow", "0"
-            elif webcam_pos == "Нижний левый угол":
-                cam_x_expr, cam_y_expr = "0", "ih-oh"
-            elif webcam_pos == "Нижний правый угол":
-                cam_x_expr, cam_y_expr = "iw-ow", "ih-oh"
-            elif "центр" in webcam_pos.lower():
-                cam_x_expr = "0" if "лев" in webcam_pos.lower() else "iw-ow"
-                cam_y_expr = "(ih-oh)/2"
-            else:  # Upper Left
-                cam_x_expr, cam_y_expr = "0", "0"
-            webcam_crop = (f"{video_in_webcam}crop=w='min(iw*{WEBCAM_BASE_FRACTION}, ih*{WEBCAM_BASE_FRACTION}*{cam_ar:.4f})':"
-                           f"h='min(ih*{WEBCAM_BASE_FRACTION}, iw*{WEBCAM_BASE_FRACTION}/{cam_ar:.4f})':"
-                           f"x='{cam_x_expr}':y='{cam_y_expr}',scale={target_w}:{webcam_h},setsar=1[webcam]")
+        webcam_crop = _webcam_crop_filter(src_size, webcam_pos, target_w, webcam_h,
+                                          webcam_zoom, webcam_offset_x, webcam_offset_y,
+                                          face_point)
 
         # the separator is a padded band on top of the main picture: same timestamps as the
         # video, unlike a separate color source, and the stack height stays exactly target_h
-        main_crop = (f"{video_in_main}crop=w='min(iw, ih*{main_ar:.4f})':h='min(ih, iw/{main_ar:.4f})'"
+        main_crop = (f"[0:v]crop=w='min(iw, ih*{main_ar:.4f})':h='min(ih, iw/{main_ar:.4f})'"
                      f":x='{x_expr}':y='(ih-oh)/2',scale={target_w}:{main_h},setsar=1,"
                      f"pad={target_w}:{main_h + SEPARATOR_HEIGHT}:0:{SEPARATOR_HEIGHT}"
                      f":color={SEPARATOR_COLOR}[main]")
@@ -5684,11 +5767,11 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             )
                         with gr.Row():
                             layout_mode = gr.Dropdown(
-                                choices=["Обычный кроп", "Вебка сверху"],
-                                value="Обычный кроп",
+                                choices=[LAYOUT_PLAIN, LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR],
+                                value=LAYOUT_PLAIN,
                                 filterable=False,
                                 label="Режим компоновки кадра",
-                                info="Стиль размещения контента"
+                                info="«1:1 (блюр)» — вебка, квадрат игры и размытый фон под субтитры (9:16)"
                             )
                             webcam_pos = gr.Dropdown(
                                 choices=["Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
