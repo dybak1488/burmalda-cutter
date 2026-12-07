@@ -2953,10 +2953,13 @@ def find_webcam_face(video_path, src_size, position, target_w, webcam_h, start_t
 
 
 def webcam_crop_box(src_size, corner, target_w, webcam_h, zoom=1.0, offset_x=0.0, offset_y=0.0, face=None):
-    """Crop rectangle for the webcam block inside its position zone.
+    """Crop rectangle for the webcam block.
 
-    zoom shrinks the box, offsets slide it from the outer edge toward the centre, and a
-    face point (source pixels) overrides the offsets while staying inside the zone.
+    zoom shrinks the box. Without a face the offsets sweep the window over the whole
+    source frame — 0 % sits at the corner's outer edge, 100 % at the opposite edge —
+    so a webcam under an overlay (radar, scoreboard, browser bars) can still be cut
+    out. With a face the window is centred on it and the offsets become a manual
+    nudge toward the opposite edge (0 % = exactly on the face).
     Returns even-sized (x, y, w, h) or None when the source size is unknown.
     """
     if not src_size:
@@ -2964,30 +2967,52 @@ def webcam_crop_box(src_size, corner, target_w, webcam_h, zoom=1.0, offset_x=0.0
     src_w, src_h = src_size
     cam_ar = target_w / float(max(1, webcam_h))
     region_x, region_y, region_w, region_h = webcam_base_box(src_size, corner, target_w, webcam_h)
-    _, is_left, anchored_top = _webcam_layout(corner)
+    mode, is_left, anchored_top = _webcam_layout(corner)
 
     zoom = max(1.0, float(zoom or 1.0))
     w = max(2, min(int(region_w / zoom) // 2 * 2, src_w // 2 * 2))
     h = max(2, min(int(round(w / cam_ar)) // 2 * 2, src_h // 2 * 2))
     slack_x = max(0, region_w - w)
     slack_y = max(0, region_h - h)
+    # the window may travel across the whole picture, not only inside its detection zone
+    full_x = max(0, src_w - w)
+    full_y = max(0, src_h - h)
+    offset_x = max(0.0, min(100.0, float(offset_x or 0.0)))
+    offset_y = max(0.0, min(100.0, float(offset_y or 0.0)))
 
     if face is not None:
-        x = int(round(face[0] - w / 2.0))
-        y = int(round(face[1] - h / 2.0))
+        # anchor on the face (never outside its search zone), then nudge toward the
+        # frame's opposite edge — 0 % reproduces the old automatic centring
+        base_x = max(region_x, min(int(round(face[0] - w / 2.0)), region_x + slack_x))
+        base_y = max(region_y, min(int(round(face[1] - h / 2.0)), region_y + slack_y))
+        if is_left:
+            x = base_x + int(round((full_x - base_x) * offset_x / 100.0))
+        else:
+            x = base_x - int(round(base_x * offset_x / 100.0))
+        if anchored_top:
+            y = base_y + int(round((full_y - base_y) * offset_y / 100.0))
+        else:
+            y = base_y - int(round(base_y * offset_y / 100.0))
+    elif mode == "side":
+        # edge-to-edge horizontally (0 % already hugs the chosen side), but keep the
+        # vertically centred zone as 0 % so a default centre-left/right webcam does
+        # not jump to the top of the screen
+        start_x = 0 if is_left else full_x
+        end_x = full_x if is_left else 0
+        x = int(round(start_x + (end_x - start_x) * offset_x / 100.0))
+        y = int(round(region_y + (full_y - region_y) * offset_y / 100.0))
     else:
-        offset_x = max(0.0, min(100.0, float(offset_x or 0.0)))
-        offset_y = max(0.0, min(100.0, float(offset_y or 0.0)))
-        dx = int(round(slack_x * offset_x / 100.0))
-        dy = int(round(slack_y * offset_y / 100.0))
-        x = region_x + (dx if is_left else slack_x - dx)
-        y = region_y + (dy if anchored_top else slack_y - dy)
+        # 0 % reproduces the old corner position; 100 % reaches the opposite frame edge
+        start_x = region_x if is_left else region_x + slack_x
+        start_y = region_y if anchored_top else region_y + slack_y
+        end_x = full_x if is_left else 0
+        end_y = full_y if anchored_top else 0
+        x = int(round(start_x + (end_x - start_x) * offset_x / 100.0))
+        y = int(round(start_y + (end_y - start_y) * offset_y / 100.0))
 
-    # keep the window inside its zone and inside the frame
-    x = max(region_x, min(x, region_x + slack_x))
-    y = max(region_y, min(y, region_y + slack_y))
-    x = max(0, min(x, src_w - w))
-    y = max(0, min(y, src_h - h))
+    # final guard: always a valid rectangle inside the source frame
+    x = max(0, min(x, full_x))
+    y = max(0, min(y, full_y))
     return (x // 2 * 2, y // 2 * 2, w, h)
 
 
@@ -5812,7 +5837,8 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             value=0,
                             step=1,
                             label="Смещение вебки по X (%)",
-                            info="0 — вплотную к краю кадра, 100 — к центру"
+                            info=("Двигает рамку по всей ширине кадра: 0 — у края выбранного угла, "
+                                  "100 — у противоположного; при автоцентре 0 — точно по лицу")
                         )
                         webcam_offset_y = gr.Slider(
                             minimum=0,
@@ -5820,7 +5846,9 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             value=0,
                             step=1,
                             label="Смещение вебки по Y (%)",
-                            info="0 — к верхней кромке зоны, 100 — к нижней"
+                            info=("Двигает рамку по всей высоте кадра от края выбранного угла "
+                                  "к противоположному; для «центра» 0 — посередине, 100 — у нижнего "
+                                  "края; при автоцентре 0 — точно по лицу")
                         )
                     with gr.Group(elem_classes=["sub-card"]):
                         gr.Markdown("👁 Контроль кадра", elem_classes=["panel-title"])
