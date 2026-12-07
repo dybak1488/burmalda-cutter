@@ -202,12 +202,16 @@ FORMAT_RESOLUTIONS = {
 WIDE_FORMATS = ("1:1", "16:9")
 
 # Layout modes. The blur-square mode is 9:16-only: a blurred full-height backdrop,
-# the webcam on top and a centred 1:1 game square right under it.
+# the webcam on top and a centred 1:1 game square right under it. The centre mode
+# keeps the whole 16:9 picture, scales it to the canvas width and centres it over a
+# blurred backdrop, leaving the strip below for subtitles.
 LAYOUT_PLAIN = "Обычный кроп"
 LAYOUT_WEBCAM_TOP = "Вебка сверху"
 LAYOUT_WEBCAM_SQUARE_BLUR = "Вебка сверху + 1:1 (блюр)"
+LAYOUT_CENTER_16_9_BLUR = "16:9 по центру (блюр)"
 LAYOUT_BLUR_SIGMA = 25
 LAYOUT_BLUR_BRIGHTNESS = -0.08
+LAYOUT_CENTER_ASPECT = 16.0 / 9.0       # game picture is centred as a 16:9 band
 
 _PROFILE_SESSIONS = {}
 _PROFILE_LOCK = threading.Lock()
@@ -768,7 +772,7 @@ DEFAULT_LLM_PROVIDER = "Groq — llama-3.3-70b (бесплатно)"
 LLM_TIMEOUT_SECONDS = 90
 # Total time the LLM stage may spend; the cloud budget also has to cover the TPM pauses
 LLM_CLOUD_BUDGET_SECONDS = 60
-LLM_GROQ_BUDGET_SECONDS = 240
+LLM_GROQ_BUDGET_SECONDS = 480
 # Groq's free tier counts tokens per minute: back-to-back batches of a long shortlist hit
 # HTTP 429, so batches are spaced out and a 429 waits for the window to roll over
 LLM_TPM_PAUSE_SECONDS = 22
@@ -3336,6 +3340,8 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
     target_w, target_h = FORMAT_RESOLUTIONS.get(clip_format, (1080, 1920))
     sx, sy = frame.shape[1] / src[0], frame.shape[0] / src[1]
     blur_square = layout_mode == LAYOUT_WEBCAM_SQUARE_BLUR and clip_format not in WIDE_FORMATS
+    center_blur = (layout_mode == LAYOUT_CENTER_16_9_BLUR
+                   and clip_format not in WIDE_FORMATS)
     use_webcam = (layout_mode in (LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR)
                   and clip_format not in WIDE_FORMATS)
     zone, box = webcam_preview_geometry(src, clip_format, webcam_pos, webcam_height_pct,
@@ -3378,6 +3384,20 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
         main = _resize_rgb(_still_crop(frame, main_aspect), width, main_h)
         separator = np.full((seam, width, 3), (15, 23, 42), dtype=np.uint8)
         composition = np.concatenate((camera, separator, main))
+    elif center_blur:
+        backdrop = _resize_rgb(_still_crop(frame, target_w / target_h), width, height)
+        backdrop = _darken_rgb(_blur_rgb(backdrop, max(1, round(25 * height / target_h))),
+                                abs(LAYOUT_BLUR_BRIGHTNESS))
+        composition = backdrop.copy()
+        main_h = max(2, int(round(width / LAYOUT_CENTER_ASPECT)))
+        main_h -= main_h % 2
+        fit_scale = min(width / frame.shape[1], main_h / frame.shape[0])
+        fit_w = max(1, int(round(frame.shape[1] * fit_scale)))
+        fit_h = max(1, int(round(frame.shape[0] * fit_scale)))
+        fit = _resize_rgb(frame, fit_w, fit_h)
+        top = max(0, (height - fit_h) // 2)
+        left = max(0, (width - fit_w) // 2)
+        composition[top:top + fit_h, left:left + fit_w] = fit
     elif clip_format == "16:9":
         composition = np.full((height, width, 3), (15, 23, 42), dtype=np.uint8)
         scale = min(width / frame.shape[1], height / frame.shape[0])
@@ -3396,6 +3416,8 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
         notes.append("вебка сверху; рамка наведена на лицо" if face else "вебка сверху; рамка по смещениям")
         if blur_square:
             notes.append("1:1 (блюр): квадрат игры под вебкой, низ — размытый фон")
+    elif center_blur:
+        notes.append("16:9 (блюр): кадр по центру, фон размыт, низ — под субтитры")
     else:
         notes.append("вебка сверху отключена для этой компоновки/кадра")
     if webcam_face_center and face is None:
@@ -3486,7 +3508,8 @@ def _normalise_preset(values) -> dict:
     choices = {
         "clip_format": set(FORMAT_RESOLUTIONS),
         "crop_offset": {"Авто-трекинг", "Центр", "Левее", "Правее"},
-        "layout_mode": {LAYOUT_PLAIN, LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR},
+        "layout_mode": {LAYOUT_PLAIN, LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR,
+                        LAYOUT_CENTER_16_9_BLUR},
         "webcam_pos": {"Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
                        "Нижний правый угол", "По центру слева", "По центру справа"},
         "subtitle_style": set(SUBTITLE_PRESETS),
@@ -4252,6 +4275,8 @@ def render_clip_ffmpeg(
     # top would show the same face twice, so these formats always fall back to a crop.
     blur_square_layout = (layout_mode == LAYOUT_WEBCAM_SQUARE_BLUR
                           and clip_format not in WIDE_FORMATS)
+    center_blur_layout = (layout_mode == LAYOUT_CENTER_16_9_BLUR
+                          and clip_format not in WIDE_FORMATS)
     use_webcam_layout = (layout_mode in (LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR)
                          and clip_format not in WIDE_FORMATS)
     src_size = None
@@ -4267,9 +4292,8 @@ def render_clip_ffmpeg(
                 # insert, ad break, cut-away): a plain crop beats an empty piece of interface.
                 use_webcam_layout = False
 
-    if use_webcam_layout:
-        # The lower frame is the game picture. Horizontal tracking here would pan into the
-        # webcam overlay and show the streamer twice, so the main crop stays centred.
+    if use_webcam_layout or center_blur_layout:
+        # The game picture is already framed; tracking would only shift it off centre.
         x_expr = "(iw-ow)/2"
     elif crop_offset == "Авто-трекинг" and clip_format != "16:9":
         # the overlay is part of the frame in a normal crop, so tracking must not chase it
@@ -4283,7 +4307,31 @@ def render_clip_ffmpeg(
     else:
         x_expr = "(iw-ow)/2"
 
-    if use_webcam_layout and blur_square_layout:
+    if center_blur_layout:
+        # Full-height blurred backdrop with the whole 16:9 picture scaled to the canvas
+        # width and centred; the blurred bands above/below hold the subtitle safe area.
+        main_h = int(round(target_w / LAYOUT_CENTER_ASPECT))
+        main_h = max(2, main_h - main_h % 2)
+        background = (f"[0:v]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
+                      f"crop={target_w}:{target_h},gblur=sigma={LAYOUT_BLUR_SIGMA},"
+                      f"eq=brightness={LAYOUT_BLUR_BRIGHTNESS},setsar=1[bg]")
+        main_frame = (f"[0:v]scale={target_w}:{main_h}:"
+                      f"force_original_aspect_ratio=decrease,setsar=1[main]")
+        compose = (f"[bg][main]overlay=0:(H-h)/2[comp];"
+                   f"[comp]subtitles='{escaped_ass}'[v]")
+
+        filter_complex_str = ";".join((background, main_frame, compose))
+
+        cmd = [
+            FFMPEG_BIN, "-y",
+            "-ss", f"{start_t:.3f}",
+            "-to", f"{end_t:.3f}",
+            "-i", video_path,
+            "-filter_complex", filter_complex_str,
+            "-map", "[v]",
+            "-map", "0:a:0?",
+        ] + encode_tail
+    elif use_webcam_layout and blur_square_layout:
         # Full-height blurred backdrop with the webcam on top and a centred 1:1 game
         # square below it; the remaining blurred strip is the subtitle safe area.
         main_size = min(target_w, target_h - webcam_h - SEPARATOR_HEIGHT)
@@ -5792,11 +5840,14 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             )
                         with gr.Row():
                             layout_mode = gr.Dropdown(
-                                choices=[LAYOUT_PLAIN, LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR],
+                                choices=[LAYOUT_PLAIN, LAYOUT_WEBCAM_TOP,
+                                         LAYOUT_WEBCAM_SQUARE_BLUR, LAYOUT_CENTER_16_9_BLUR],
                                 value=LAYOUT_PLAIN,
                                 filterable=False,
                                 label="Режим компоновки кадра",
-                                info="«1:1 (блюр)» — вебка, квадрат игры и размытый фон под субтитры (9:16)"
+                                info=("«1:1 (блюр)» — вебка и квадрат игры; "
+                                      "«16:9 по центру (блюр)» — весь кадр игры "
+                                      "с размытым фоном (9:16 и 4:5)")
                             )
                             webcam_pos = gr.Dropdown(
                                 choices=["Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
