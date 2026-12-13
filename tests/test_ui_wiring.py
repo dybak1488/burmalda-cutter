@@ -42,6 +42,7 @@ EXPECTED_WIRING = [
     ("uniquify", "Checkbox"),
     ("burn_hook_title", "Checkbox"),
     ("viral_hooks", "Checkbox"),
+    ("retention_style", "Dropdown"),
 ]
 
 
@@ -142,6 +143,7 @@ class ProcessVideoCallTests(unittest.TestCase):
             uniquify=False,
             burn_hook_title=False,
             viral_hooks=False,
+            retention_style=app.PRESET_FALLBACKS["retention_style"],
         )
         args.update(overrides)
         with mock.patch.object(app, "resolve_video_source", side_effect=fake_resolve):

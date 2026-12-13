@@ -8,7 +8,7 @@ from unittest import mock
 import numpy as np
 
 import app
-from moments.retention import render_rings_retention, render_rings_still
+from moments.retention import RETENTION_STYLES, render_rings_retention, render_rings_still
 
 
 class RingsRenderTests(unittest.TestCase):
@@ -226,6 +226,87 @@ class WebcamRetentionLayoutTests(unittest.TestCase):
         self.assertEqual(app._normalise_preset(
             {"layout_mode": app.LAYOUT_WEBCAM_RETENTION_RINGS})["layout_mode"],
             app.LAYOUT_WEBCAM_RETENTION_RINGS)
+
+
+class RetentionStyleTests(unittest.TestCase):
+    STYLES = ("rings", "tunnel", "countdown", "multiplier")
+
+    def test_registry_has_four_friendly_names(self):
+        self.assertEqual(set(RETENTION_STYLES), set(self.STYLES))
+        self.assertEqual(app.retention_style_key(RETENTION_STYLES["tunnel"]), "tunnel")
+        self.assertEqual(app.retention_style_key("хаос"), "rings")
+        self.assertIn(app.PRESET_FALLBACKS["retention_style"], RETENTION_STYLES.values())
+
+    def test_every_style_renders_a_still_frame(self):
+        for style in self.STYLES:
+            with self.subTest(style=style):
+                frame = render_rings_still(180, 320, phase=0.4, seed=5, style=style)
+                self.assertEqual(frame.shape, (320, 180, 3))
+                self.assertGreater(int(frame.max()), 60)      # something neon is drawn
+                self.assertLess(int(frame[0, 0].max()), 60)  # dark background corner
+
+    def test_every_style_encodes_a_short_mp4(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        for style in self.STYLES:
+            with self.subTest(style=style):
+                path = os.path.join(temp, style + ".mp4")
+                render_rings_retention(path, 180, 320, 0.4, fps=10, seed=4,
+                                       ffmpeg_bin=app.FFMPEG_BIN, style=style)
+                self.assertGreater(os.path.getsize(path), 1024)
+                self.assertEqual(app.probe_video_size(path), (180, 320))
+
+    def test_counter_and_multiplier_labels_ignore_system_fonts(self):
+        from moments import retention as retention_module
+        for text in ("437", "500", "x2", "x3", "x4"):
+            label = retention_module._label_rgba(text, 48, (255, 255, 255))
+            self.assertGreater(int(label[..., 3].max()), 0, "текст %r не нарисовался" % text)
+        counter = render_rings_still(360, 640, seed=9, style="countdown")
+        self.assertGreater(int(counter[240:400, 100:260].max()), 80)
+        chips = render_rings_still(360, 640, seed=2, style="multiplier")
+        self.assertGreater(int(chips.max()), 100)
+
+    def test_preview_redraws_when_the_style_changes(self):
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame[:, :] = (40, 80, 120)
+        cache = dict(frame=frame, source_size=(1920, 1080), second=0, faces={})
+        compositions = {}
+        for style in self.STYLES:
+            _canvas, composition, status, _cache = app.redraw_preview(
+                cache, "9:16", app.LAYOUT_RETENTION_RINGS, retention_style=style)
+            self.assertEqual(composition.shape[:2], (480, 270))
+            self.assertIn("залипалка", status)
+            compositions[style] = composition
+        self.assertFalse(np.array_equal(compositions["rings"], compositions["tunnel"]))
+        self.assertFalse(np.array_equal(compositions["rings"], compositions["countdown"]))
+        self.assertFalse(np.array_equal(compositions["rings"], compositions["multiplier"]))
+
+    def test_render_forwards_the_ui_label_as_a_style_key(self):
+        captured = {}
+
+        def fake_rings(path, width, height, duration, **kwargs):
+            captured.update(kwargs)
+            captured["path"] = path
+            with open(path, "wb") as handle:
+                handle.write(b"x")
+
+        with mock.patch.object(app, "render_rings_retention", side_effect=fake_rings), \
+                mock.patch.object(app, "run_ffmpeg_with_progress"), \
+                mock.patch.object(app, "probe_has_audio", return_value=False), \
+                mock.patch.object(app, "measure_loudness", return_value=None):
+            app.render_clip_ffmpeg("v.mp4", 0.0, 5.0, "s.ass", "out.mp4",
+                                   layout_mode=app.LAYOUT_RETENTION_RINGS,
+                                   crop_offset="Центр",
+                                   retention_style=RETENTION_STYLES["countdown"])
+        self.assertEqual(captured["style"], "countdown")
+        self.assertFalse(os.path.exists(captured["path"]), "временный ret_mp4 должен удаляться")
+
+    def test_style_is_validated_in_presets(self):
+        label = RETENTION_STYLES["tunnel"]
+        self.assertEqual(app._normalise_preset(
+            {"retention_style": label})["retention_style"], label)
+        self.assertEqual(app._normalise_preset(
+            {"retention_style": "хаос"})["retention_style"],
+            app.PRESET_FALLBACKS["retention_style"])
 
 
 if __name__ == "__main__":

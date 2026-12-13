@@ -24,7 +24,13 @@ import numpy as np
 from bisect import bisect_left, bisect_right
 from moments.scoring import CandidateScorer, PROFILES, DEFAULT_PROFILE
 from moments import output_history, editing, downloader
-from moments.retention import render_rings_retention, render_rings_still
+from moments.retention import (
+    DEFAULT_RETENTION_STYLE,
+    RETENTION_STYLES,
+    render_rings_retention,
+    render_rings_still,
+    retention_style_key,
+)
 from moments.subtitle_dictionary import parse_dictionary, corrected_words, prompt_with_dictionary, EXAMPLE_DICTIONARY
 import scipy.io.wavfile as wavfile
 from datetime import datetime
@@ -3395,7 +3401,8 @@ def _darken_rgb(frame, amount):
 
 def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кроп", crop_offset="Центр",
                    webcam_pos="Верхний левый угол", webcam_height_pct=30., webcam_zoom=1.35,
-                   webcam_offset_x=0., webcam_offset_y=0., webcam_face_center=False, margin_v=420):
+                   webcam_offset_x=0., webcam_offset_y=0., webcam_face_center=False, margin_v=420,
+                   retention_style=None):
     """Only numpy/PIL and optional still-image YuNet: never open the source video."""
     if not cache or cache.get("frame") is None:
         return None, None, "👁 Выберите источник и нажмите «Проверить кадр».", cache
@@ -3496,7 +3503,8 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
         x, y, w, h = scaled(box)
         top = _resize_rgb(frame[y:y+h, x:x+w], width, main_prev)
         separator = np.full((seam, width, 3), (15, 23, 42), dtype=np.uint8)
-        panel = render_rings_still(width, ret_prev, phase=0.7, seed=11)
+        panel = render_rings_still(width, ret_prev, phase=0.7, seed=11,
+                                   style=retention_style_key(retention_style))
         composition = np.concatenate((top, separator, panel))
     elif retention:
         # Top zone keeps the usual tracked crop; the lower zone is the retention game.
@@ -3510,7 +3518,8 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
         top = _resize_rgb(_still_crop(frame, target_w / float(main_h), crop_offset),
                           width, main_prev)
         separator = np.full((seam, width, 3), (15, 23, 42), dtype=np.uint8)
-        panel = render_rings_still(width, ret_prev, phase=0.7, seed=11)
+        panel = render_rings_still(width, ret_prev, phase=0.7, seed=11,
+                                   style=retention_style_key(retention_style))
         composition = np.concatenate((top, separator, panel))
     elif clip_format == "16:9":
         composition = np.full((height, width, 3), (15, 23, 42), dtype=np.uint8)
@@ -3533,9 +3542,11 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
     elif center_blur:
         notes.append("16:9 (блюр): кадр по центру, фон размыт, низ — под субтитры")
     elif webcam_retention:
-        notes.append("вебка + залипалка: вебка сверху, кольца снизу; субтитры — в верхней зоне")
+        notes.append("вебка + залипалка «%s»: вебка сверху, панель снизу; субтитры — в верхней зоне"
+                     % RETENTION_STYLES[retention_style_key(retention_style)])
     elif retention:
-        notes.append("залипалка: игра сверху, кольца снизу; субтитры — в верхней зоне")
+        notes.append("залипалка «%s»: игра сверху, панель снизу; субтитры — в верхней зоне"
+                     % RETENTION_STYLES[retention_style_key(retention_style)])
     else:
         notes.append("вебка сверху отключена для этой компоновки/кадра")
     if webcam_face_center and face is None:
@@ -3595,7 +3606,7 @@ PRESET_FIELDS = (
     "clip_format", "crop_offset", "layout_mode", "webcam_pos", "webcam_height_pct",
     "webcam_zoom", "webcam_face_center", "webcam_offset_x", "webcam_offset_y",
     "subtitle_style", "subtitle_font_size", "margin_v", "uniquify", "burn_hook_title",
-    "viral_hooks",
+    "viral_hooks", "retention_style",
 )
 # Type of each field is taken from the widget default, so a hand-edited file cannot feed
 # a string into a slider or a bool into a dropdown.
@@ -3615,6 +3626,7 @@ PRESET_FALLBACKS = {
     "uniquify": False,
     "burn_hook_title": False,
     "viral_hooks": False,
+    "retention_style": RETENTION_STYLES[DEFAULT_RETENTION_STYLE],
 }
 
 
@@ -3636,6 +3648,7 @@ def _normalise_preset(values) -> dict:
         "webcam_pos": {"Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
                        "Нижний правый угол", "По центру слева", "По центру справа"},
         "subtitle_style": set(SUBTITLE_PRESETS),
+        "retention_style": set(RETENTION_STYLES.values()),
     }
     bounds = {"webcam_height_pct": (20, 40), "webcam_zoom": (1., 2.2),
               "webcam_offset_x": (0, 100), "webcam_offset_y": (0, 100),
@@ -4035,14 +4048,14 @@ def render_review_selection(selected, clip_format, crop_offset, layout_mode, web
                             webcam_offset_y, subtitle_style, subtitle_font_size, margin_v,
                             dictionary_text, profile_label, uniquify=False, burn_hook_title=False,
                             viral_hooks=False, custom_rules="", post_template="",
-                            request: gr.Request = None):
+                            retention_style=None, request: gr.Request = None):
     try:
         session = _review_session(request)
         settings = snapshot_render_settings(
             clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
             webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
             subtitle_font_size, margin_v, dictionary_text, profile_label, uniquify,
-            burn_hook_title, viral_hooks, custom_rules, post_template)
+            burn_hook_title, viral_hooks, custom_rules, post_template, retention_style)
         job = _REVIEW_JOBS.get(session)
     except ValueError as error:
         yield "⚠️ " + html.escape(str(error)), []
@@ -4129,14 +4142,14 @@ def rerender_history_clip(clip_format, crop_offset, layout_mode, webcam_pos, web
                           subtitle_style, subtitle_font_size, margin_v, dictionary_text,
                           profile_label, uniquify=False, burn_hook_title=False,
                           viral_hooks=False, custom_rules="", post_template="",
-                          request: gr.Request = None):
+                          retention_style=None, request: gr.Request = None):
     try:
         session = _review_session(request)
         settings = snapshot_render_settings(
             clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
             webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
             subtitle_font_size, margin_v, dictionary_text, profile_label, uniquify,
-            burn_hook_title, viral_hooks, custom_rules, post_template)
+            burn_hook_title, viral_hooks, custom_rules, post_template, retention_style)
         _HISTORY_JOBS.get(session)
     except ValueError as error:
         yield "⚠️ %s Сначала нажмите «Загрузить для правки»." % html.escape(str(error)), []
@@ -4394,6 +4407,7 @@ def render_clip_ffmpeg(
     webcam_offset_y: float = 0.0,
     webcam_face_center: bool = False,
     uniquify: bool = False,
+    retention_style: str = PRESET_FALLBACKS["retention_style"],
     progress_cb=None
 ):
     """Renders formatted clip with optional horizontal tracking, streamer webcam layout, and burned-in ASS subtitles using FFmpeg."""
@@ -4480,7 +4494,8 @@ def render_clip_ffmpeg(
             fd, ret_mp4 = tempfile.mkstemp(prefix="bc_retention_", suffix=".mp4")
             os.close(fd)
             render_rings_retention(ret_mp4, target_w, ret_h, end_t - start_t,
-                                   ffmpeg_bin=FFMPEG_BIN)
+                                   ffmpeg_bin=FFMPEG_BIN,
+                                   style=retention_style_key(retention_style))
             pad_top = (f"pad={target_w}:{main_h + SEPARATOR_HEIGHT}:0:0:"
                        f"color={SEPARATOR_COLOR},subtitles='{escaped_ass}'[top]")
             if webcam_retention_layout:
@@ -4732,11 +4747,13 @@ def snapshot_render_settings(clip_format, crop_offset, layout_mode, webcam_pos, 
                              webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
                              subtitle_style, subtitle_font_size, margin_v, dictionary_text, profile_label,
                              uniquify=False, burn_hook_title=False, viral_hooks=False,
-                             custom_rules="", post_template=""):
+                             custom_rules="", post_template="", retention_style=None):
     settings = _normalise_preset(dict(zip(PRESET_FIELDS, [
         clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
         webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size,
-        margin_v, uniquify, burn_hook_title, viral_hooks])))
+        margin_v, uniquify, burn_hook_title, viral_hooks,
+        retention_style if retention_style is not None
+        else PRESET_FALLBACKS["retention_style"]])))
     settings["rules"] = parse_dictionary(dictionary_text)
     settings["profile"] = CONTENT_PROFILE_LABELS.get(profile_label, DEFAULT_PROFILE)
     settings["custom_rules"] = str(custom_rules or "").strip()
@@ -4793,7 +4810,7 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
             geometry = {key: settings[key] for key in (
                 "clip_format", "crop_offset", "layout_mode", "webcam_pos", "webcam_height_pct",
                 "webcam_zoom", "webcam_offset_x", "webcam_offset_y", "webcam_face_center",
-                "uniquify")}
+                "uniquify", "retention_style")}
             render_clip_ffmpeg(video_path=job["working_video"], start_t=clip["start"], end_t=clip["end"],
                                ass_path=ass_file, output_mp4=output, progress_cb=clip_progress, **geometry)
             post_text = "\n\n".join(part for part in (
@@ -4864,6 +4881,7 @@ def process_video(
     uniquify=False,
     burn_hook_title=False,
     viral_hooks=False,
+    retention_style=PRESET_FALLBACKS["retention_style"],
     progress=gr.Progress()
 ):
     """Main pipeline handling video processing step by step with optional manual time range restriction.
@@ -4882,6 +4900,7 @@ def process_video(
     layout_mode = str(layout_mode or "Обычный кроп").strip()
     webcam_pos = str(webcam_pos or "Верхний левый угол").strip()
     subtitle_style = str(subtitle_style or DEFAULT_SUBTITLE_STYLE).strip()
+    retention_style = str(retention_style or PRESET_FALLBACKS["retention_style"]).strip()
     llm_provider = str(llm_provider or DEFAULT_LLM_PROVIDER).strip()
     llm_model = str(llm_model or "").strip()
     llm_base_url = str(llm_base_url or "").strip()
@@ -5285,7 +5304,7 @@ def process_video(
         settings = {key: value for key, value in zip(PRESET_FIELDS, [
             clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
             webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size,
-            margin_v, uniquify, burn_hook_title, viral_hooks])}
+            margin_v, uniquify, burn_hook_title, viral_hooks, retention_style])}
         settings["rules"] = dict(getattr(run, "rules", {}))
         settings["profile"] = getattr(run, "profile", DEFAULT_PROFILE)
         settings["custom_rules"] = getattr(run, "custom_rules", "")
@@ -6147,6 +6166,14 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                                 label="Позиция веб-камеры в исходнике",
                                 info="Угол или центральная зона (треть экрана) — откуда вырезать вебку"
                             )
+                        retention_style = gr.Dropdown(
+                            choices=list(RETENTION_STYLES.values()),
+                            value=PRESET_FALLBACKS["retention_style"],
+                            filterable=False,
+                            label="Стиль залипалки",
+                            info=("Используется режимами «Кадр + залипалка» и «Вебка + залипалка»: "
+                                  "кольца, тоннель-пожиратель, счётчик отскоков или чаша дуг с множителями")
+                        )
                     with gr.Group(elem_classes=["sub-card"]):
                         gr.Markdown("🎥 Геометрия веб-камеры", elem_classes=["panel-title"])
                         webcam_height_pct = gr.Slider(
@@ -6477,7 +6504,8 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             llm_key_input,
             uniquify,
             burn_hook_title,
-            viral_hooks
+            viral_hooks,
+            retention_style
         ],
         outputs=[pipeline_payload, file_output]
     )
@@ -6489,7 +6517,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                        webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
                        subtitle_style, subtitle_font_size, margin_v, dictionary_text,
                        content_profile, uniquify, burn_hook_title, viral_hooks,
-                       llm_custom_rules, post_template]
+                       llm_custom_rules, post_template, retention_style]
     cut_event.then(fn=show_review,
                    outputs=[review_selection, review_current, review_status, review_player])
     review_current.change(fn=review_preview, inputs=[review_current], outputs=[review_player],
@@ -6543,7 +6571,8 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             margin_v,
             uniquify,
             burn_hook_title,
-            viral_hooks
+            viral_hooks,
+            retention_style
         ],
         outputs=[preset_dropdown, preset_status, preset_confirm]
     )
@@ -6573,6 +6602,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             uniquify,
             burn_hook_title,
             viral_hooks,
+            retention_style,
             content_profile,
             preset_status
         ]
@@ -6581,12 +6611,13 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
     preset_widgets = [clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
                       webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
                       subtitle_style, subtitle_font_size, margin_v, uniquify, burn_hook_title,
-                      viral_hooks]
+                      viral_hooks, retention_style]
     builtin_apply.click(fn=ui_apply_builtin, inputs=[builtin_dropdown],
                         outputs=preset_widgets + [content_profile, preset_status])
 
     preview_settings = [clip_format, layout_mode, crop_offset, webcam_pos, webcam_height_pct,
-                        webcam_zoom, webcam_offset_x, webcam_offset_y, webcam_face_center, margin_v]
+                        webcam_zoom, webcam_offset_x, webcam_offset_y, webcam_face_center, margin_v,
+                        retention_style]
     preview_outputs = [preview_image, preview_composition, preview_status, preview_state]
     preview_btn.click(fn=refresh_preview,
                       inputs=[video_input, local_path_input, preview_seconds, preview_state] + preview_settings,
