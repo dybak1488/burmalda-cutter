@@ -158,6 +158,44 @@ class CustomRulesTests(unittest.TestCase):
         self.assertNotEqual(app.prompt_signature("правило А"), app.prompt_signature())
 
 
+class ViralHooksTests(unittest.TestCase):
+    def setUp(self):
+        app.STOP_EVENT.clear()
+        self.requests = []
+
+    def call(self, viral_hooks):
+        def fake_urlopen(request, timeout=None):
+            self.requests.append(json.loads(request.data.decode("utf-8")))
+            return FakeResponse('{"items": []}')
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            app.call_llm_json("https://api.example.com/v1/chat/completions", "key",
+                              "model", "user prompt", viral_hooks=viral_hooks)
+        return self.requests[-1]["messages"][0]["content"]
+
+    def test_disabled_mode_keeps_the_base_prompt_and_signature(self):
+        self.assertEqual(self.call(False), app.LLM_SYSTEM_PROMPT)
+        self.assertEqual(app.prompt_signature(viral_hooks=False), app.prompt_signature())
+
+    def test_enabled_mode_appends_the_hook_instruction(self):
+        system = self.call(True)
+        self.assertTrue(system.startswith(app.LLM_SYSTEM_PROMPT))
+        self.assertTrue(system.endswith(app.VIRAL_HOOK_PROMPT))
+        self.assertIn("Shorts/TikTok", system)
+
+    def test_enabled_mode_has_its_own_cache_identity(self):
+        self.assertNotEqual(app.prompt_signature(viral_hooks=True), app.prompt_signature())
+        plain = app._llm_cache_path("model-a", "текст", "https://a.example/v1")
+        viral = app._llm_cache_path("model-a", "текст", "https://a.example/v1",
+                                    viral_hooks=True)
+        self.assertNotEqual(plain, viral)
+
+    def test_viral_hooks_is_a_preset_boolean(self):
+        self.assertIn("viral_hooks", app.PRESET_FIELDS)
+        self.assertIs(app.PRESET_FALLBACKS["viral_hooks"], False)
+        self.assertIs(app._normalise_preset({"viral_hooks": "true"})["viral_hooks"], True)
+
+
 class PostDescriptionTests(unittest.TestCase):
     def setUp(self):
         self.temp = self.enterContext(tempfile.TemporaryDirectory())

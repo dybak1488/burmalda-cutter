@@ -41,6 +41,7 @@ EXPECTED_WIRING = [
     ("llm_key_input", "Textbox"),
     ("uniquify", "Checkbox"),
     ("burn_hook_title", "Checkbox"),
+    ("viral_hooks", "Checkbox"),
 ]
 
 
@@ -85,9 +86,10 @@ class ProcessVideoSignatureTests(unittest.TestCase):
         for name, widget in zip(params, widgets):
             if type(widget).__name__ == "Checkbox":
                 self.assertIn(name, {"webcam_face_center", "use_llm", "uniquify",
-                                     "burn_hook_title"},
+                                     "burn_hook_title", "viral_hooks"},
                               "чекбокс подан в параметр %r" % name)
-            if name in {"webcam_face_center", "use_llm", "uniquify", "burn_hook_title"}:
+            if name in {"webcam_face_center", "use_llm", "uniquify", "burn_hook_title",
+                       "viral_hooks"}:
                 self.assertEqual(type(widget).__name__, "Checkbox",
                                  "в параметр %r подан %s" % (name, type(widget).__name__))
 
@@ -139,6 +141,7 @@ class ProcessVideoCallTests(unittest.TestCase):
             llm_key_input="key",
             uniquify=False,
             burn_hook_title=False,
+            viral_hooks=False,
         )
         args.update(overrides)
         with mock.patch.object(app, "resolve_video_source", side_effect=fake_resolve):

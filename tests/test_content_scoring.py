@@ -200,11 +200,11 @@ class ProfileAndPromptTests(unittest.TestCase):
         functions = list(app.demo.fns.values())
         process = next(fn for fn in functions if fn.fn is app.process_video)
         prepare = next(fn for fn in functions if fn.fn is app.prepare_content_profile)
-        self.assertEqual(len(process.inputs), 27)
+        self.assertEqual(len(process.inputs), 28)
         self.assertEqual(len(prepare.inputs), 1)
         self.assertEqual(prepare.inputs[0].label, "Профиль контента")
         self.assertTrue(inspect.isgeneratorfunction(app.process_video))
-        self.assertEqual(len([p for p in inspect.signature(app.process_video).parameters if p != "progress"]), 27)
+        self.assertEqual(len([p for p in inspect.signature(app.process_video).parameters if p != "progress"]), 28)
 
     def test_cache_identity_includes_profile_features_and_sources(self):
         item = candidate(0, 40, 80)

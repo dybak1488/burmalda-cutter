@@ -266,7 +266,7 @@ def _request_session():
 
 
 def prepare_workflow_options(review_enabled, dictionary_text, custom_rules="",
-                             post_template="", request: gr.Request = None):
+                             post_template="", viral_hooks=False, request: gr.Request = None):
     rules = parse_dictionary(dictionary_text)
     session = getattr(request, "session_hash", None)
     if not session:
@@ -281,6 +281,7 @@ def prepare_workflow_options(review_enabled, dictionary_text, custom_rules="",
         _WORKFLOW_OPTIONS[session] = dict(review=bool(review_enabled), rules=rules,
                                           custom_rules=str(custom_rules or "").strip(),
                                           post_template=str(post_template or ""),
+                                          viral_hooks=bool(viral_hooks),
                                           updated=now)
 
 
@@ -302,6 +303,7 @@ class ProcessingRun:
             self.review = options.get("review", False)
             self.rules = dict(options.get("rules", {}))
             self.custom_rules = str(options.get("custom_rules", "") or "")
+            self.viral_hooks = bool(options.get("viral_hooks", False))
             self.post_template = str(options.get("post_template", "") or "")
 
     def finish(self):
@@ -933,13 +935,22 @@ def _format_mmss(seconds: float) -> str:
 
 LLM_CACHE_VERSION = 1
 
-def prompt_signature(custom_rules: str = "") -> str:
+# Appended to the system prompt only when the user asks for viral hooks, so the default
+# prompt (and every cached verdict keyed by it) stays byte-identical.
+VIRAL_HOOK_PROMPT = (
+    "Режим вирусных хуков для title: пиши дерзкий кликбейтный заголовок для Shorts/TikTok — "
+    "2–5 слов, живая реакция, интрига или абсурд в стиле нарезчиков стримов. "
+    "Без двоеточий и сухих пересказов вида «X, Y и Z»: заголовок должен заставлять открыть клип."
+)
+
+
+def prompt_signature(custom_rules: str = "", viral_hooks: bool = False) -> str:
     """Hash of everything that changes a verdict: prompts, context window, user rules."""
     try:
         template = inspect.getsource(_build_llm_prompt)
     except Exception:
         template = "build_llm_prompt"
-    material = "\n".join([
+    material = [
         f"llm_cache={LLM_CACHE_VERSION}",
         LLM_SYSTEM_PROMPT,
         json.dumps(PROFILES, ensure_ascii=False, sort_keys=True),
@@ -947,16 +958,20 @@ def prompt_signature(custom_rules: str = "") -> str:
         f"context={LLM_CONTEXT_SECONDS}",
         f"scan={LLM_AD_SCAN_SECONDS}",
         "rules=" + str(custom_rules or "").strip(),
-    ])
-    return hashlib.sha1(material.encode("utf-8")).hexdigest()[:12]
+    ]
+    # false must not change the signature: that would silently invalidate the old cache
+    if viral_hooks:
+        material.append("viral_hooks=1")
+    return hashlib.sha1("\n".join(material).encode("utf-8")).hexdigest()[:12]
 
 
-def _llm_cache_path(model: str, text: str, provider: str = "", custom_rules: str = "") -> str:
+def _llm_cache_path(model: str, text: str, provider: str = "", custom_rules: str = "",
+                    viral_hooks: bool = False) -> str:
     """Cache identity: schema version + prompt signature + provider + model + fragment text."""
     material = "\n".join([
         "llm",
         str(LLM_CACHE_VERSION),
-        prompt_signature(custom_rules),
+        prompt_signature(custom_rules, viral_hooks),
         (provider or "").strip().lower(),
         (model or "").strip(),
         text,
@@ -965,8 +980,9 @@ def _llm_cache_path(model: str, text: str, provider: str = "", custom_rules: str
     return os.path.join(LLM_CACHE_SUBDIR, digest + ".json")
 
 
-def load_llm_verdict(model: str, text: str, provider: str = "", custom_rules: str = ""):
-    path = _llm_cache_path(model, text, provider, custom_rules)
+def load_llm_verdict(model: str, text: str, provider: str = "", custom_rules: str = "",
+                     viral_hooks: bool = False):
+    path = _llm_cache_path(model, text, provider, custom_rules, viral_hooks)
     try:
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as handle:
@@ -981,14 +997,14 @@ def load_llm_verdict(model: str, text: str, provider: str = "", custom_rules: st
 
 
 def save_llm_verdict(model: str, text: str, verdict: dict, provider: str = "",
-                     custom_rules: str = "") -> None:
+                     custom_rules: str = "", viral_hooks: bool = False) -> None:
     try:
         os.makedirs(LLM_CACHE_SUBDIR, exist_ok=True)
         payload = {"version": LLM_CACHE_VERSION,
                    "score": verdict["score"],
                    "is_ad": verdict["is_ad"],
                    "title": verdict["title"]}
-        path = _llm_cache_path(model, text, provider, custom_rules)
+        path = _llm_cache_path(model, text, provider, custom_rules, viral_hooks)
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False)
     except Exception:
@@ -1058,7 +1074,7 @@ def _call_ollama_native(base_url: str, model: str, system_prompt: str, user_prom
 
 def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
                   timeout: int = LLM_TIMEOUT_SECONDS, error_sink=None, deadline=None,
-                  custom_rules: str = ""):
+                  custom_rules: str = "", viral_hooks: bool = False):
     """One chat completion, returns the parsed JSON or None.
 
     Groq, Cerebras and Gemini speak OpenAI-compatible HTTP; a local Ollama server is asked
@@ -1084,6 +1100,8 @@ def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
     if rules:
         # user rules go last: they must outweigh the generic instructions
         system_prompt += "\n\nОсобые правила пользователя (обязательны):\n" + rules
+    if viral_hooks:
+        system_prompt += "\n\n" + VIRAL_HOOK_PROMPT
 
     if STOP_EVENT.is_set():
         _note("остановлено пользователем")
@@ -1389,6 +1407,7 @@ def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
     api_key = (settings.get("api_key") or "").strip()
     local = bool(settings.get("local")) or _is_local_endpoint(base_url)
     custom_rules = str(settings.get("custom_rules") or "").strip()
+    viral_hooks = bool(settings.get("viral_hooks"))
     # only providers with a tokens-per-minute ceiling pay for the pause between batches
     tpm_limited = not local and _endpoint_matches(base_url, LLM_TPM_LIMITED_HOSTS)
     summary = {"ok": False, "evaluated": 0, "from_cache": 0, "requested": 0, "ads": 0,
@@ -1413,9 +1432,14 @@ def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
             summary["prefiltered"] += 1
             continue
         cache_text = _llm_cache_text(candidate)
-        verdict = ((load_llm_verdict(model, cache_text, provider=base_url,
-                                     custom_rules=custom_rules)) if custom_rules else
-                   load_llm_verdict(model, cache_text, provider=base_url))
+        # only pass the optional kwargs when set: the default path keeps the plain
+        # (model, text, provider) call that older integrations and mocks expect
+        cache_kwargs = {}
+        if custom_rules:
+            cache_kwargs["custom_rules"] = custom_rules
+        if viral_hooks:
+            cache_kwargs["viral_hooks"] = True
+        verdict = load_llm_verdict(model, cache_text, provider=base_url, **cache_kwargs)
         if verdict is not None:
             candidate["llm"] = verdict
             summary["from_cache"] += 1
@@ -1519,6 +1543,8 @@ def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
                     error_sink=error_sink, deadline=deadline)
                 if custom_rules:
                     llm_kwargs["custom_rules"] = custom_rules
+                if viral_hooks:
+                    llm_kwargs["viral_hooks"] = True
                 result = call_llm_json(
                     base_url, api_key, model, _build_llm_prompt(items, local=local),
                     **llm_kwargs)
@@ -1570,11 +1596,12 @@ def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
                     unanswered.append((index, cache_text))
                     continue
                 candidates[index]["llm"] = verdict
+                save_kwargs = {}
                 if custom_rules:
-                    save_llm_verdict(model, cache_text, verdict, provider=base_url,
-                                     custom_rules=custom_rules)
-                else:
-                    save_llm_verdict(model, cache_text, verdict, provider=base_url)
+                    save_kwargs["custom_rules"] = custom_rules
+                if viral_hooks:
+                    save_kwargs["viral_hooks"] = True
+                save_llm_verdict(model, cache_text, verdict, provider=base_url, **save_kwargs)
                 summary["evaluated"] += 1
         return unanswered
 
@@ -3497,6 +3524,7 @@ PRESET_FIELDS = (
     "clip_format", "crop_offset", "layout_mode", "webcam_pos", "webcam_height_pct",
     "webcam_zoom", "webcam_face_center", "webcam_offset_x", "webcam_offset_y",
     "subtitle_style", "subtitle_font_size", "margin_v", "uniquify", "burn_hook_title",
+    "viral_hooks",
 )
 # Type of each field is taken from the widget default, so a hand-edited file cannot feed
 # a string into a slider or a bool into a dropdown.
@@ -3515,6 +3543,7 @@ PRESET_FALLBACKS = {
     "margin_v": 420,
     "uniquify": False,
     "burn_hook_title": False,
+    "viral_hooks": False,
 }
 
 
@@ -3933,14 +3962,15 @@ def render_review_selection(selected, clip_format, crop_offset, layout_mode, web
                             webcam_height_pct, webcam_zoom, webcam_face_center, webcam_offset_x,
                             webcam_offset_y, subtitle_style, subtitle_font_size, margin_v,
                             dictionary_text, profile_label, uniquify=False, burn_hook_title=False,
-                            custom_rules="", post_template="", request: gr.Request = None):
+                            viral_hooks=False, custom_rules="", post_template="",
+                            request: gr.Request = None):
     try:
         session = _review_session(request)
         settings = snapshot_render_settings(
             clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
             webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
             subtitle_font_size, margin_v, dictionary_text, profile_label, uniquify,
-            burn_hook_title, custom_rules, post_template)
+            burn_hook_title, viral_hooks, custom_rules, post_template)
         job = _REVIEW_JOBS.get(session)
     except ValueError as error:
         yield "⚠️ " + html.escape(str(error)), []
@@ -4026,14 +4056,15 @@ def rerender_history_clip(clip_format, crop_offset, layout_mode, webcam_pos, web
                           webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
                           subtitle_style, subtitle_font_size, margin_v, dictionary_text,
                           profile_label, uniquify=False, burn_hook_title=False,
-                          custom_rules="", post_template="", request: gr.Request = None):
+                          viral_hooks=False, custom_rules="", post_template="",
+                          request: gr.Request = None):
     try:
         session = _review_session(request)
         settings = snapshot_render_settings(
             clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
             webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
             subtitle_font_size, margin_v, dictionary_text, profile_label, uniquify,
-            burn_hook_title, custom_rules, post_template)
+            burn_hook_title, viral_hooks, custom_rules, post_template)
         _HISTORY_JOBS.get(session)
     except ValueError as error:
         yield "⚠️ %s Сначала нажмите «Загрузить для правки»." % html.escape(str(error)), []
@@ -4567,11 +4598,12 @@ def _recipe_dir():
 def snapshot_render_settings(clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
                              webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
                              subtitle_style, subtitle_font_size, margin_v, dictionary_text, profile_label,
-                             uniquify=False, burn_hook_title=False, custom_rules="", post_template=""):
+                             uniquify=False, burn_hook_title=False, viral_hooks=False,
+                             custom_rules="", post_template=""):
     settings = _normalise_preset(dict(zip(PRESET_FIELDS, [
         clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
         webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size,
-        margin_v, uniquify, burn_hook_title])))
+        margin_v, uniquify, burn_hook_title, viral_hooks])))
     settings["rules"] = parse_dictionary(dictionary_text)
     settings["profile"] = CONTENT_PROFILE_LABELS.get(profile_label, DEFAULT_PROFILE)
     settings["custom_rules"] = str(custom_rules or "").strip()
@@ -4698,6 +4730,7 @@ def process_video(
     llm_key_input="",
     uniquify=False,
     burn_hook_title=False,
+    viral_hooks=False,
     progress=gr.Progress()
 ):
     """Main pipeline handling video processing step by step with optional manual time range restriction.
@@ -4725,6 +4758,7 @@ def process_video(
     webcam_face_center = bool(webcam_face_center)
     uniquify = bool(uniquify)
     burn_hook_title = bool(burn_hook_title)
+    viral_hooks = bool(viral_hooks)
 
     STOP_EVENT.clear()
     
@@ -4991,7 +5025,8 @@ def process_video(
                         {"base_url": base_url, "api_key": api_key, "model": model,
                          "label": llm_label, "local": local_endpoint,
                          "range_start": extract_start,
-                         "custom_rules": getattr(run, "custom_rules", "")},
+                         "custom_rules": getattr(run, "custom_rules", ""),
+                         "viral_hooks": getattr(run, "viral_hooks", False)},
                         shortlist, status_cb=on_llm_status),
                     lambda elapsed: emit_step(
                         3, "🤖", "LLM-отбор лучших моментов (%s)" % llm_label,
@@ -5117,7 +5152,7 @@ def process_video(
         settings = {key: value for key, value in zip(PRESET_FIELDS, [
             clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
             webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size,
-            margin_v, uniquify, burn_hook_title])}
+            margin_v, uniquify, burn_hook_title, viral_hooks])}
         settings["rules"] = dict(getattr(run, "rules", {}))
         settings["profile"] = getattr(run, "profile", DEFAULT_PROFILE)
         settings["custom_rules"] = getattr(run, "custom_rules", "")
@@ -6199,6 +6234,12 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             info=("Добавляются в конец системной инструкции; смена правил "
                                   "сбрасывает кэш оценок LLM")
                         )
+                        viral_hooks = gr.Checkbox(
+                            value=False,
+                            label="Вирусные хуки для заголовков",
+                            info=("LLM пишет дерзкий кликбейтный заголовок на 2–5 слов в стиле "
+                                  "Shorts/TikTok; кэш оценок для этого режима отдельный")
+                        )
                     llm_provider.change(
                         fn=llm_provider_fields,
                         inputs=[llm_provider],
@@ -6267,7 +6308,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
     # an invalid dictionary raises here, so .success never starts the analysis
     workflow_event = profile_event.success(
         fn=prepare_workflow_options,
-        inputs=[review_enabled, dictionary_text, llm_custom_rules, post_template],
+        inputs=[review_enabled, dictionary_text, llm_custom_rules, post_template, viral_hooks],
         outputs=[], queue=True
     )
     cut_event = workflow_event.success(
@@ -6299,7 +6340,8 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             llm_base_url,
             llm_key_input,
             uniquify,
-            burn_hook_title
+            burn_hook_title,
+            viral_hooks
         ],
         outputs=[pipeline_payload, file_output]
     )
@@ -6310,8 +6352,8 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
     render_settings = [clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
                        webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
                        subtitle_style, subtitle_font_size, margin_v, dictionary_text,
-                       content_profile, uniquify, burn_hook_title, llm_custom_rules,
-                       post_template]
+                       content_profile, uniquify, burn_hook_title, viral_hooks,
+                       llm_custom_rules, post_template]
     cut_event.then(fn=show_review,
                    outputs=[review_selection, review_current, review_status, review_player])
     review_current.change(fn=review_preview, inputs=[review_current], outputs=[review_player],
@@ -6364,7 +6406,8 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             subtitle_font_size,
             margin_v,
             uniquify,
-            burn_hook_title
+            burn_hook_title,
+            viral_hooks
         ],
         outputs=[preset_dropdown, preset_status, preset_confirm]
     )
@@ -6393,6 +6436,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             margin_v,
             uniquify,
             burn_hook_title,
+            viral_hooks,
             content_profile,
             preset_status
         ]
@@ -6400,7 +6444,8 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
 
     preset_widgets = [clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
                       webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
-                      subtitle_style, subtitle_font_size, margin_v, uniquify, burn_hook_title]
+                      subtitle_style, subtitle_font_size, margin_v, uniquify, burn_hook_title,
+                      viral_hooks]
     builtin_apply.click(fn=ui_apply_builtin, inputs=[builtin_dropdown],
                         outputs=preset_widgets + [content_profile, preset_status])
 
