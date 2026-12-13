@@ -24,6 +24,7 @@ import numpy as np
 from bisect import bisect_left, bisect_right
 from moments.scoring import CandidateScorer, PROFILES, DEFAULT_PROFILE
 from moments import output_history, editing, downloader
+from moments.retention import render_rings_retention, render_rings_still
 from moments.subtitle_dictionary import parse_dictionary, corrected_words, prompt_with_dictionary, EXAMPLE_DICTIONARY
 import scipy.io.wavfile as wavfile
 from datetime import datetime
@@ -210,9 +211,11 @@ LAYOUT_PLAIN = "Обычный кроп"
 LAYOUT_WEBCAM_TOP = "Вебка сверху"
 LAYOUT_WEBCAM_SQUARE_BLUR = "Вебка сверху + 1:1 (блюр)"
 LAYOUT_CENTER_16_9_BLUR = "16:9 по центру (блюр)"
+LAYOUT_RETENTION_RINGS = "Кадр + залипалка (кольца)"
 LAYOUT_BLUR_SIGMA = 25
 LAYOUT_BLUR_BRIGHTNESS = -0.08
 LAYOUT_CENTER_ASPECT = 16.0 / 9.0       # game picture is centred as a 16:9 band
+LAYOUT_RETENTION_MAIN_PCT = 0.62        # share of the height kept for the stream
 
 _PROFILE_SESSIONS = {}
 _PROFILE_LOCK = threading.Lock()
@@ -2789,6 +2792,19 @@ CLIP_TAIL_SECONDS = 0.6
 SEPARATOR_HEIGHT = 4
 SEPARATOR_COLOR = "0x0f172a"
 
+
+def retention_split_height(target_h):
+    """(main_h, ret_h) for the retention layout: both even and summing to the canvas."""
+    main_h = int(round(target_h * LAYOUT_RETENTION_MAIN_PCT))
+    main_h -= main_h % 2
+    ret_h = max(2, int(target_h) - main_h - SEPARATOR_HEIGHT)
+    ret_h -= ret_h % 2
+    main_h = int(target_h) - ret_h - SEPARATOR_HEIGHT
+    if main_h % 2:
+        main_h -= 2
+        ret_h += 2
+    return main_h, ret_h
+
 # single-pass fallback when measurement fails; the accurate path uses measured_* values
 AUDIO_LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 
@@ -3389,6 +3405,8 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
     blur_square = layout_mode == LAYOUT_WEBCAM_SQUARE_BLUR and clip_format not in WIDE_FORMATS
     center_blur = (layout_mode == LAYOUT_CENTER_16_9_BLUR
                    and clip_format not in WIDE_FORMATS)
+    retention = (layout_mode == LAYOUT_RETENTION_RINGS
+                 and clip_format not in WIDE_FORMATS)
     use_webcam = (layout_mode in (LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR)
                   and clip_format not in WIDE_FORMATS)
     zone, box = webcam_preview_geometry(src, clip_format, webcam_pos, webcam_height_pct,
@@ -3445,6 +3463,20 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
         top = max(0, (height - fit_h) // 2)
         left = max(0, (width - fit_w) // 2)
         composition[top:top + fit_h, left:left + fit_w] = fit
+    elif retention:
+        # Top zone keeps the usual tracked crop; the lower zone is the retention game.
+        main_h, _ret_h = retention_split_height(target_h)
+        main_prev = max(2, int(round(height * main_h / float(target_h))))
+        seam = max(1, int(round(height * SEPARATOR_HEIGHT / float(target_h))))
+        ret_prev = max(2, height - main_prev - seam)
+        if ret_prev % 2:            # render_rings_still rounds the panel to even pixels
+            main_prev += ret_prev % 2
+            ret_prev -= ret_prev % 2
+        top = _resize_rgb(_still_crop(frame, target_w / float(main_h), crop_offset),
+                          width, main_prev)
+        separator = np.full((seam, width, 3), (15, 23, 42), dtype=np.uint8)
+        panel = render_rings_still(width, ret_prev, phase=0.7, seed=11)
+        composition = np.concatenate((top, separator, panel))
     elif clip_format == "16:9":
         composition = np.full((height, width, 3), (15, 23, 42), dtype=np.uint8)
         scale = min(width / frame.shape[1], height / frame.shape[0])
@@ -3465,6 +3497,8 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
             notes.append("1:1 (блюр): квадрат игры под вебкой, низ — размытый фон")
     elif center_blur:
         notes.append("16:9 (блюр): кадр по центру, фон размыт, низ — под субтитры")
+    elif retention:
+        notes.append("залипалка: игра сверху, кольца снизу; субтитры — в верхней зоне")
     else:
         notes.append("вебка сверху отключена для этой компоновки/кадра")
     if webcam_face_center and face is None:
@@ -3560,7 +3594,7 @@ def _normalise_preset(values) -> dict:
         "clip_format": set(FORMAT_RESOLUTIONS),
         "crop_offset": {"Авто-трекинг", "Центр", "Левее", "Правее"},
         "layout_mode": {LAYOUT_PLAIN, LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR,
-                        LAYOUT_CENTER_16_9_BLUR},
+                        LAYOUT_CENTER_16_9_BLUR, LAYOUT_RETENTION_RINGS},
         "webcam_pos": {"Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
                        "Нижний правый угол", "По центру слева", "По центру справа"},
         "subtitle_style": set(SUBTITLE_PRESETS),
@@ -4362,6 +4396,8 @@ def render_clip_ffmpeg(
                           and clip_format not in WIDE_FORMATS)
     use_webcam_layout = (layout_mode in (LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR)
                          and clip_format not in WIDE_FORMATS)
+    retention_layout = (layout_mode == LAYOUT_RETENTION_RINGS
+                        and clip_format not in WIDE_FORMATS)
     src_size = None
     face_point = None
     webcam_h = webcam_block_height(target_h, webcam_height_pct)
@@ -4389,6 +4425,46 @@ def render_clip_ffmpeg(
         x_expr = "(iw-ow)*0.9"
     else:
         x_expr = "(iw-ow)/2"
+
+    if retention_layout:
+        # The stream keeps the top ~62% with its subtitles already burned in; the lower
+        # strip is a procedurally generated retention game, so it never repeats.
+        main_h, ret_h = retention_split_height(target_h)
+        ret_mp4 = None
+        try:
+            fd, ret_mp4 = tempfile.mkstemp(prefix="bc_retention_", suffix=".mp4")
+            os.close(fd)
+            render_rings_retention(ret_mp4, target_w, ret_h, end_t - start_t,
+                                   ffmpeg_bin=FFMPEG_BIN)
+            main_ar = target_w / float(main_h)
+            top = (f"[0:v]crop=w='min(iw,ih*{main_ar:.4f})':h='min(ih,iw/{main_ar:.4f})'"
+                   f":x='{x_expr}':y='(ih-oh)/2',scale={target_w}:{main_h},setsar=1,"
+                   f"pad={target_w}:{main_h + SEPARATOR_HEIGHT}:0:0:color={SEPARATOR_COLOR},"
+                   f"subtitles='{escaped_ass}'[top]")
+            bottom = (f"[1:v]scale={target_w}:{ret_h}:force_original_aspect_ratio=increase,"
+                      f"crop={target_w}:{ret_h},setsar=1[bot]")
+            # jitter the finished stack so the game and the rings stay in sync
+            stack = f"[top][bot]vstack=inputs=2,setsar=1{uniq_suffix}[v]"
+            filter_complex_str = ";".join((top, bottom, stack))
+
+            cmd = [
+                FFMPEG_BIN, "-y",
+                "-ss", f"{start_t:.3f}",
+                "-to", f"{end_t:.3f}",
+                "-i", video_path,
+                "-i", ret_mp4,
+                "-filter_complex", filter_complex_str,
+                "-map", "[v]",
+                "-map", "0:a:0?",
+            ] + encode_tail
+            run_ffmpeg_with_progress(cmd, end_t - start_t, progress_cb=progress_cb)
+        finally:
+            if ret_mp4:
+                try:
+                    os.remove(ret_mp4)
+                except OSError:
+                    pass
+        return
 
     if center_blur_layout:
         # Full-height blurred backdrop with the whole 16:9 picture scaled to the canvas
@@ -5995,13 +6071,15 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                         with gr.Row():
                             layout_mode = gr.Dropdown(
                                 choices=[LAYOUT_PLAIN, LAYOUT_WEBCAM_TOP,
-                                         LAYOUT_WEBCAM_SQUARE_BLUR, LAYOUT_CENTER_16_9_BLUR],
+                                         LAYOUT_WEBCAM_SQUARE_BLUR, LAYOUT_CENTER_16_9_BLUR,
+                                         LAYOUT_RETENTION_RINGS],
                                 value=LAYOUT_PLAIN,
                                 filterable=False,
                                 label="Режим компоновки кадра",
                                 info=("«1:1 (блюр)» — вебка и квадрат игры; "
                                       "«16:9 по центру (блюр)» — весь кадр игры "
-                                      "с размытым фоном (9:16 и 4:5)")
+                                      "с размытым фоном; «залипалка» — игра сверху, "
+                                      "кольца снизу (9:16 и 4:5)")
                             )
                             webcam_pos = gr.Dropdown(
                                 choices=["Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
