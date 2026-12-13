@@ -212,6 +212,7 @@ LAYOUT_WEBCAM_TOP = "Вебка сверху"
 LAYOUT_WEBCAM_SQUARE_BLUR = "Вебка сверху + 1:1 (блюр)"
 LAYOUT_CENTER_16_9_BLUR = "16:9 по центру (блюр)"
 LAYOUT_RETENTION_RINGS = "Кадр + залипалка (кольца)"
+LAYOUT_WEBCAM_RETENTION_RINGS = "Вебка + залипалка (кольца)"
 LAYOUT_BLUR_SIGMA = 25
 LAYOUT_BLUR_BRIGHTNESS = -0.08
 LAYOUT_CENTER_ASPECT = 16.0 / 9.0       # game picture is centred as a 16:9 band
@@ -3407,20 +3408,40 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
                    and clip_format not in WIDE_FORMATS)
     retention = (layout_mode == LAYOUT_RETENTION_RINGS
                  and clip_format not in WIDE_FORMATS)
+    webcam_retention = (layout_mode == LAYOUT_WEBCAM_RETENTION_RINGS
+                        and clip_format not in WIDE_FORMATS)
     use_webcam = (layout_mode in (LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR)
                   and clip_format not in WIDE_FORMATS)
-    zone, box = webcam_preview_geometry(src, clip_format, webcam_pos, webcam_height_pct,
-                                        webcam_zoom, webcam_offset_x, webcam_offset_y)
-    face = _preview_face(cache, zone) if use_webcam and webcam_face_center else None
-    if face:
+    if webcam_retention:
+        # the hybrid cuts the webcam for the full top zone, not for webcam_height_pct
+        cam_block_h = retention_split_height(target_h)[0]
+        zone = webcam_base_box(src, webcam_pos, target_w, cam_block_h)
+        box = webcam_crop_box(src, webcam_pos, target_w, cam_block_h, webcam_zoom,
+                              webcam_offset_x, webcam_offset_y)
+    else:
         zone, box = webcam_preview_geometry(src, clip_format, webcam_pos, webcam_height_pct,
-                                            webcam_zoom, webcam_offset_x, webcam_offset_y, face)
-    if use_webcam and webcam_face_center and face is None and face_detection_available():
-        use_webcam = False
+                                            webcam_zoom, webcam_offset_x, webcam_offset_y)
+    show_box = use_webcam or webcam_retention
+    face = _preview_face(cache, zone) if show_box and webcam_face_center else None
+    if face:
+        if webcam_retention:
+            zone = webcam_base_box(src, webcam_pos, target_w, cam_block_h)
+            box = webcam_crop_box(src, webcam_pos, target_w, cam_block_h, webcam_zoom,
+                                  webcam_offset_x, webcam_offset_y, face)
+        else:
+            zone, box = webcam_preview_geometry(src, clip_format, webcam_pos, webcam_height_pct,
+                                                webcam_zoom, webcam_offset_x, webcam_offset_y, face)
+    if webcam_face_center and face is None and face_detection_available():
+        if use_webcam:
+            use_webcam = False
+        if webcam_retention:
+            webcam_retention = False
+            retention = True
+        show_box = use_webcam
     def scaled(rect):
         return (round(rect[0] * sx), round(rect[1] * sy), max(1, round(rect[2] * sx)), max(1, round(rect[3] * sy)))
-    canvas = draw_webcam_preview(frame, scaled(zone) if use_webcam else None,
-                                 scaled(box) if use_webcam else None,
+    canvas = draw_webcam_preview(frame, scaled(zone) if show_box else None,
+                                 scaled(box) if show_box else None,
                                  (face[0] * sx, face[1] * sy) if face else None)
     height = 480
     width = max(1, round(height * target_w / target_h))
@@ -3463,6 +3484,20 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
         top = max(0, (height - fit_h) // 2)
         left = max(0, (width - fit_w) // 2)
         composition[top:top + fit_h, left:left + fit_w] = fit
+    elif webcam_retention:
+        # Top zone is the cropped webcam, the lower zone is the retention game.
+        main_h, _ret_h = retention_split_height(target_h)
+        main_prev = max(2, int(round(height * main_h / float(target_h))))
+        seam = max(1, int(round(height * SEPARATOR_HEIGHT / float(target_h))))
+        ret_prev = max(2, height - main_prev - seam)
+        if ret_prev % 2:            # render_rings_still rounds the panel to even pixels
+            main_prev += ret_prev % 2
+            ret_prev -= ret_prev % 2
+        x, y, w, h = scaled(box)
+        top = _resize_rgb(frame[y:y+h, x:x+w], width, main_prev)
+        separator = np.full((seam, width, 3), (15, 23, 42), dtype=np.uint8)
+        panel = render_rings_still(width, ret_prev, phase=0.7, seed=11)
+        composition = np.concatenate((top, separator, panel))
     elif retention:
         # Top zone keeps the usual tracked crop; the lower zone is the retention game.
         main_h, _ret_h = retention_split_height(target_h)
@@ -3497,6 +3532,8 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
             notes.append("1:1 (блюр): квадрат игры под вебкой, низ — размытый фон")
     elif center_blur:
         notes.append("16:9 (блюр): кадр по центру, фон размыт, низ — под субтитры")
+    elif webcam_retention:
+        notes.append("вебка + залипалка: вебка сверху, кольца снизу; субтитры — в верхней зоне")
     elif retention:
         notes.append("залипалка: игра сверху, кольца снизу; субтитры — в верхней зоне")
     else:
@@ -3594,7 +3631,8 @@ def _normalise_preset(values) -> dict:
         "clip_format": set(FORMAT_RESOLUTIONS),
         "crop_offset": {"Авто-трекинг", "Центр", "Левее", "Правее"},
         "layout_mode": {LAYOUT_PLAIN, LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR,
-                        LAYOUT_CENTER_16_9_BLUR, LAYOUT_RETENTION_RINGS},
+                        LAYOUT_CENTER_16_9_BLUR, LAYOUT_RETENTION_RINGS,
+                        LAYOUT_WEBCAM_RETENTION_RINGS},
         "webcam_pos": {"Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
                        "Нижний правый угол", "По центру слева", "По центру справа"},
         "subtitle_style": set(SUBTITLE_PRESETS),
@@ -4398,20 +4436,27 @@ def render_clip_ffmpeg(
                          and clip_format not in WIDE_FORMATS)
     retention_layout = (layout_mode == LAYOUT_RETENTION_RINGS
                         and clip_format not in WIDE_FORMATS)
+    webcam_retention_layout = (layout_mode == LAYOUT_WEBCAM_RETENTION_RINGS
+                               and clip_format not in WIDE_FORMATS)
     src_size = None
     face_point = None
     webcam_h = webcam_block_height(target_h, webcam_height_pct)
-    if use_webcam_layout:
+    if use_webcam_layout or webcam_retention_layout:
         src_size = probe_video_size(video_path)
+        face_block_h = retention_split_height(target_h)[0] if webcam_retention_layout else webcam_h
         if webcam_face_center:
-            face_point = find_webcam_face(video_path, src_size, webcam_pos, target_w, webcam_h,
-                                          start_t, end_t)
+            face_point = find_webcam_face(video_path, src_size, webcam_pos, target_w,
+                                          face_block_h, start_t, end_t)
             if face_point is None and face_detection_available():
                 # No streamer face anywhere in the webcam zone during this clip (fullscreen
                 # insert, ad break, cut-away): a plain crop beats an empty piece of interface.
-                use_webcam_layout = False
+                if webcam_retention_layout:
+                    webcam_retention_layout = False
+                    retention_layout = True
+                else:
+                    use_webcam_layout = False
 
-    if use_webcam_layout or center_blur_layout:
+    if use_webcam_layout or center_blur_layout or webcam_retention_layout:
         # The game picture is already framed; tracking would only shift it off centre.
         x_expr = "(iw-ow)/2"
     elif crop_offset == "Авто-трекинг" and clip_format != "16:9":
@@ -4426,9 +4471,9 @@ def render_clip_ffmpeg(
     else:
         x_expr = "(iw-ow)/2"
 
-    if retention_layout:
-        # The stream keeps the top ~62% with its subtitles already burned in; the lower
-        # strip is a procedurally generated retention game, so it never repeats.
+    if retention_layout or webcam_retention_layout:
+        # The top ~62% keeps the stream (or the streamer webcam) with subtitles already
+        # burned in; the lower strip is a procedural retention game, so it never repeats.
         main_h, ret_h = retention_split_height(target_h)
         ret_mp4 = None
         try:
@@ -4436,16 +4481,28 @@ def render_clip_ffmpeg(
             os.close(fd)
             render_rings_retention(ret_mp4, target_w, ret_h, end_t - start_t,
                                    ffmpeg_bin=FFMPEG_BIN)
-            main_ar = target_w / float(main_h)
-            top = (f"[0:v]crop=w='min(iw,ih*{main_ar:.4f})':h='min(ih,iw/{main_ar:.4f})'"
-                   f":x='{x_expr}':y='(ih-oh)/2',scale={target_w}:{main_h},setsar=1,"
-                   f"pad={target_w}:{main_h + SEPARATOR_HEIGHT}:0:0:color={SEPARATOR_COLOR},"
-                   f"subtitles='{escaped_ass}'[top]")
+            pad_top = (f"pad={target_w}:{main_h + SEPARATOR_HEIGHT}:0:0:"
+                       f"color={SEPARATOR_COLOR},subtitles='{escaped_ass}'[top]")
+            if webcam_retention_layout:
+                webcam_crop = _webcam_crop_filter(
+                    src_size, webcam_pos, target_w, main_h, webcam_zoom,
+                    webcam_offset_x, webcam_offset_y, face_point)
+                top = f"[webcam]{pad_top}"
+                top_chain = webcam_crop
+            else:
+                main_ar = target_w / float(main_h)
+                top = (f"[0:v]crop=w='min(iw,ih*{main_ar:.4f})':h='min(ih,iw/{main_ar:.4f})'"
+                       f":x='{x_expr}':y='(ih-oh)/2',scale={target_w}:{main_h},setsar=1,"
+                       f"{pad_top}")
+                top_chain = None
             bottom = (f"[1:v]scale={target_w}:{ret_h}:force_original_aspect_ratio=increase,"
                       f"crop={target_w}:{ret_h},setsar=1[bot]")
             # jitter the finished stack so the game and the rings stay in sync
             stack = f"[top][bot]vstack=inputs=2,setsar=1{uniq_suffix}[v]"
-            filter_complex_str = ";".join((top, bottom, stack))
+            if top_chain:
+                filter_complex_str = ";".join((top_chain, top, bottom, stack))
+            else:
+                filter_complex_str = ";".join((top, bottom, stack))
 
             cmd = [
                 FFMPEG_BIN, "-y",
@@ -6072,14 +6129,15 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             layout_mode = gr.Dropdown(
                                 choices=[LAYOUT_PLAIN, LAYOUT_WEBCAM_TOP,
                                          LAYOUT_WEBCAM_SQUARE_BLUR, LAYOUT_CENTER_16_9_BLUR,
-                                         LAYOUT_RETENTION_RINGS],
+                                         LAYOUT_RETENTION_RINGS,
+                                         LAYOUT_WEBCAM_RETENTION_RINGS],
                                 value=LAYOUT_PLAIN,
                                 filterable=False,
                                 label="Режим компоновки кадра",
                                 info=("«1:1 (блюр)» — вебка и квадрат игры; "
                                       "«16:9 по центру (блюр)» — весь кадр игры "
-                                      "с размытым фоном; «залипалка» — игра сверху, "
-                                      "кольца снизу (9:16 и 4:5)")
+                                      "с размытым фоном; «залипалка» — игра или "
+                                      "вебка сверху, кольца снизу (9:16 и 4:5)")
                             )
                             webcam_pos = gr.Dropdown(
                                 choices=["Верхний левый угол", "Верхний правый угол", "Нижний левый угол",

@@ -142,7 +142,8 @@ class BlurLayoutContractTests(unittest.TestCase):
                   for choice in app.layout_mode.choices]
         self.assertEqual(labels, [app.LAYOUT_PLAIN, app.LAYOUT_WEBCAM_TOP, BLUR,
                                   app.LAYOUT_CENTER_16_9_BLUR,
-                                  app.LAYOUT_RETENTION_RINGS])
+                                  app.LAYOUT_RETENTION_RINGS,
+                                  app.LAYOUT_WEBCAM_RETENTION_RINGS])
         self.assertFalse(app.layout_mode.filterable)
 
 

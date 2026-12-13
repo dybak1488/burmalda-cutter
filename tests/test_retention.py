@@ -122,5 +122,111 @@ class RetentionLayoutTests(unittest.TestCase):
             app.LAYOUT_RETENTION_RINGS)
 
 
+class WebcamRetentionLayoutTests(unittest.TestCase):
+    def render(self, clip_format="9:16", face_center=False, face_point=None,
+               detector=True):
+        captured = {}
+
+        def fake_rings(output_path, width, height, duration, **kwargs):
+            captured["rings"] = (output_path, width, height, duration, kwargs)
+            with open(output_path, "wb") as handle:
+                handle.write(b"fake")
+
+        def fake_run(cmd, duration, progress_cb=None):
+            captured["cmd"] = cmd
+            if cmd.count("-i") > 1:
+                second_input = cmd.index("-i", cmd.index("-i") + 1) + 1
+                captured["exists_during_run"] = os.path.isfile(cmd[second_input])
+
+        with mock.patch.object(app, "render_rings_retention", side_effect=fake_rings), \
+                mock.patch.object(app, "run_ffmpeg_with_progress", side_effect=fake_run), \
+                mock.patch.object(app, "probe_has_audio", return_value=False), \
+                mock.patch.object(app, "measure_loudness", return_value=None), \
+                mock.patch.object(app, "probe_video_size", return_value=(1920, 1080)), \
+                mock.patch.object(app, "webcam_crop_box", return_value=(0, 0, 672, 358)), \
+                mock.patch.object(app, "find_webcam_face", return_value=face_point) as finder, \
+                mock.patch.object(app, "face_detection_available", return_value=detector):
+            app.render_clip_ffmpeg(
+                "v.mp4", 0.0, 10.0, "s.ass", "out.mp4",
+                clip_format=clip_format, crop_offset="Центр",
+                layout_mode=app.LAYOUT_WEBCAM_RETENTION_RINGS,
+                webcam_pos="Верхний левый угол", webcam_height_pct=30,
+                webcam_zoom=1.35, webcam_offset_x=0.0, webcam_offset_y=0.0,
+                webcam_face_center=face_center)
+        return captured, finder
+
+    def test_webcam_is_stacked_over_the_rings(self):
+        captured, _finder = self.render()
+        path, width, height, duration, _kwargs = captured["rings"]
+        main_h, ret_h = app.retention_split_height(1920)
+        self.assertEqual((width, duration), (1080, 10.0))
+        self.assertEqual(height, ret_h)
+
+        cmd = captured["cmd"]
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        self.assertIn("[0:v]crop=672:358:0:0,scale=1080:%d,setsar=1[webcam]" % main_h,
+                      graph)
+        self.assertIn("[webcam]pad=1080:%d:0:0:color=%s,subtitles="
+                      % (main_h + app.SEPARATOR_HEIGHT, app.SEPARATOR_COLOR), graph)
+        self.assertIn("[1:v]", graph)
+        self.assertIn("vstack=inputs=2", graph)
+        self.assertLess(graph.index("subtitles="), graph.index("vstack"))
+        self.assertTrue(captured["exists_during_run"])
+        self.assertFalse(os.path.exists(path), "временный ret_mp4 должен удаляться")
+
+    def test_face_search_uses_the_whole_top_zone(self):
+        captured, finder = self.render(face_center=True, face_point=(600, 300))
+        args = finder.call_args[0]
+        self.assertEqual(args[3], 1080)
+        self.assertEqual(args[4], app.retention_split_height(1920)[0])
+        graph = captured["cmd"][captured["cmd"].index("-filter_complex") + 1]
+        self.assertIn("[webcam]", graph)
+
+    def test_missing_face_falls_back_to_the_plain_retention_layout(self):
+        captured, _finder = self.render(face_center=True, face_point=None,
+                                        detector=True)
+        graph = captured["cmd"][captured["cmd"].index("-filter_complex") + 1]
+        self.assertNotIn("[webcam]", graph)
+        self.assertIn("crop=w='min(iw", graph)
+        self.assertIn("vstack=inputs=2", graph)
+
+    def test_wide_formats_ignore_the_hybrid_layout(self):
+        captured, _finder = self.render(clip_format="1:1")
+        self.assertNotIn("rings", captured)
+        self.assertNotIn("-filter_complex", captured["cmd"])
+
+    def test_preview_draws_the_webcam_box_and_the_rings_panel(self):
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame[:, :] = (40, 80, 120)
+        box = app.webcam_crop_box((1920, 1080), "Верхний левый угол", 1080,
+                                  app.retention_split_height(1920)[0], 1.35)
+        x, y, w, h = box
+        frame[y:y + h, x:x + w] = (255, 0, 0)
+        cache = dict(frame=frame, source_size=(1920, 1080), second=0, faces={})
+        with mock.patch.object(app, "face_detection_available", return_value=False):
+            canvas, composition, status, _cache = app.redraw_preview(
+                cache, "9:16", app.LAYOUT_WEBCAM_RETENTION_RINGS,
+                webcam_pos="Верхний левый угол", webcam_height_pct=30,
+                webcam_zoom=1.35)
+
+        yellow = np.array(app.PREVIEW_BOX_COLOR, dtype=np.uint8)
+        self.assertTrue((canvas == yellow).all(axis=2).any(), "жёлтая рамка захвата")
+        self.assertEqual(composition.shape[:2], (480, 270))
+        self.assertIn("вебка + залипалка", status)
+        # cropped webcam (red) fills the top zone
+        self.assertGreater(int(composition[40, 135, 0]), 200)
+        self.assertLess(int(composition[40, 135, 2]), 60)
+        # neon rings below the separator
+        self.assertGreater(int(composition[380:].max()), 60)
+
+    def test_hybrid_layout_is_available_in_ui_and_presets(self):
+        labels = [choice[0] if isinstance(choice, (tuple, list)) else choice
+                  for choice in app.layout_mode.choices]
+        self.assertIn(app.LAYOUT_WEBCAM_RETENTION_RINGS, labels)
+        self.assertEqual(app._normalise_preset(
+            {"layout_mode": app.LAYOUT_WEBCAM_RETENTION_RINGS})["layout_mode"],
+            app.LAYOUT_WEBCAM_RETENTION_RINGS)
+
+
 if __name__ == "__main__":
     unittest.main()
