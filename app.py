@@ -16,6 +16,7 @@ import inspect
 import json
 import hashlib
 import html
+import random
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -264,7 +265,8 @@ def _request_session():
         return None
 
 
-def prepare_workflow_options(review_enabled, dictionary_text, request: gr.Request):
+def prepare_workflow_options(review_enabled, dictionary_text, custom_rules="",
+                             post_template="", request: gr.Request = None):
     rules = parse_dictionary(dictionary_text)
     session = getattr(request, "session_hash", None)
     if not session:
@@ -276,7 +278,10 @@ def prepare_workflow_options(review_enabled, dictionary_text, request: gr.Reques
                 _WORKFLOW_OPTIONS.pop(key)
         if len(_WORKFLOW_OPTIONS) >= 256 and session not in _WORKFLOW_OPTIONS:
             _WORKFLOW_OPTIONS.pop(next(iter(_WORKFLOW_OPTIONS)))
-        _WORKFLOW_OPTIONS[session] = dict(review=bool(review_enabled), rules=rules, updated=now)
+        _WORKFLOW_OPTIONS[session] = dict(review=bool(review_enabled), rules=rules,
+                                          custom_rules=str(custom_rules or "").strip(),
+                                          post_template=str(post_template or ""),
+                                          updated=now)
 
 
 _RUN_CONTEXT = contextvars.ContextVar("processing_run", default=None)
@@ -296,6 +301,8 @@ class ProcessingRun:
             options = _WORKFLOW_OPTIONS.get(self.session, {})
             self.review = options.get("review", False)
             self.rules = dict(options.get("rules", {}))
+            self.custom_rules = str(options.get("custom_rules", "") or "")
+            self.post_template = str(options.get("post_template", "") or "")
 
     def finish(self):
         self.cancelled.set()
@@ -926,35 +933,30 @@ def _format_mmss(seconds: float) -> str:
 
 LLM_CACHE_VERSION = 1
 
-_PROMPT_SIGNATURE = ""
+def prompt_signature(custom_rules: str = "") -> str:
+    """Hash of everything that changes a verdict: prompts, context window, user rules."""
+    try:
+        template = inspect.getsource(_build_llm_prompt)
+    except Exception:
+        template = "build_llm_prompt"
+    material = "\n".join([
+        f"llm_cache={LLM_CACHE_VERSION}",
+        LLM_SYSTEM_PROMPT,
+        json.dumps(PROFILES, ensure_ascii=False, sort_keys=True),
+        template,
+        f"context={LLM_CONTEXT_SECONDS}",
+        f"scan={LLM_AD_SCAN_SECONDS}",
+        "rules=" + str(custom_rules or "").strip(),
+    ])
+    return hashlib.sha1(material.encode("utf-8")).hexdigest()[:12]
 
 
-def prompt_signature() -> str:
-    """Hash of everything that changes a verdict: prompts, context window, validation rules."""
-    global _PROMPT_SIGNATURE
-    if not _PROMPT_SIGNATURE:
-        try:
-            template = inspect.getsource(_build_llm_prompt)
-        except Exception:
-            template = "build_llm_prompt"
-        material = "\n".join([
-            f"llm_cache={LLM_CACHE_VERSION}",
-            LLM_SYSTEM_PROMPT,
-            json.dumps(PROFILES, ensure_ascii=False, sort_keys=True),
-            template,
-            f"context={LLM_CONTEXT_SECONDS}",
-            f"scan={LLM_AD_SCAN_SECONDS}",
-        ])
-        _PROMPT_SIGNATURE = hashlib.sha1(material.encode("utf-8")).hexdigest()[:12]
-    return _PROMPT_SIGNATURE
-
-
-def _llm_cache_path(model: str, text: str, provider: str = "") -> str:
+def _llm_cache_path(model: str, text: str, provider: str = "", custom_rules: str = "") -> str:
     """Cache identity: schema version + prompt signature + provider + model + fragment text."""
     material = "\n".join([
         "llm",
         str(LLM_CACHE_VERSION),
-        prompt_signature(),
+        prompt_signature(custom_rules),
         (provider or "").strip().lower(),
         (model or "").strip(),
         text,
@@ -963,8 +965,8 @@ def _llm_cache_path(model: str, text: str, provider: str = "") -> str:
     return os.path.join(LLM_CACHE_SUBDIR, digest + ".json")
 
 
-def load_llm_verdict(model: str, text: str, provider: str = ""):
-    path = _llm_cache_path(model, text, provider)
+def load_llm_verdict(model: str, text: str, provider: str = "", custom_rules: str = ""):
+    path = _llm_cache_path(model, text, provider, custom_rules)
     try:
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as handle:
@@ -978,14 +980,16 @@ def load_llm_verdict(model: str, text: str, provider: str = ""):
     return None
 
 
-def save_llm_verdict(model: str, text: str, verdict: dict, provider: str = "") -> None:
+def save_llm_verdict(model: str, text: str, verdict: dict, provider: str = "",
+                     custom_rules: str = "") -> None:
     try:
         os.makedirs(LLM_CACHE_SUBDIR, exist_ok=True)
         payload = {"version": LLM_CACHE_VERSION,
                    "score": verdict["score"],
                    "is_ad": verdict["is_ad"],
                    "title": verdict["title"]}
-        with open(_llm_cache_path(model, text, provider), "w", encoding="utf-8") as handle:
+        path = _llm_cache_path(model, text, provider, custom_rules)
+        with open(path, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False)
     except Exception:
         pass
@@ -1053,7 +1057,8 @@ def _call_ollama_native(base_url: str, model: str, system_prompt: str, user_prom
 
 
 def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
-                  timeout: int = LLM_TIMEOUT_SECONDS, error_sink=None, deadline=None):
+                  timeout: int = LLM_TIMEOUT_SECONDS, error_sink=None, deadline=None,
+                  custom_rules: str = ""):
     """One chat completion, returns the parsed JSON or None.
 
     Groq, Cerebras and Gemini speak OpenAI-compatible HTTP; a local Ollama server is asked
@@ -1075,6 +1080,10 @@ def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
 
     local = _is_local_endpoint(base_url)
     system_prompt = LLM_SYSTEM_PROMPT + ("\n\n/no_think" if local else "")
+    rules = str(custom_rules or "").strip()
+    if rules:
+        # user rules go last: they must outweigh the generic instructions
+        system_prompt += "\n\nОсобые правила пользователя (обязательны):\n" + rules
 
     if STOP_EVENT.is_set():
         _note("остановлено пользователем")
@@ -1379,6 +1388,7 @@ def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
     base_url = (settings.get("base_url") or "").strip()
     api_key = (settings.get("api_key") or "").strip()
     local = bool(settings.get("local")) or _is_local_endpoint(base_url)
+    custom_rules = str(settings.get("custom_rules") or "").strip()
     # only providers with a tokens-per-minute ceiling pay for the pause between batches
     tpm_limited = not local and _endpoint_matches(base_url, LLM_TPM_LIMITED_HOSTS)
     summary = {"ok": False, "evaluated": 0, "from_cache": 0, "requested": 0, "ads": 0,
@@ -1403,7 +1413,9 @@ def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
             summary["prefiltered"] += 1
             continue
         cache_text = _llm_cache_text(candidate)
-        verdict = load_llm_verdict(model, cache_text, provider=base_url)
+        verdict = ((load_llm_verdict(model, cache_text, provider=base_url,
+                                     custom_rules=custom_rules)) if custom_rules else
+                   load_llm_verdict(model, cache_text, provider=base_url))
         if verdict is not None:
             candidate["llm"] = verdict
             summary["from_cache"] += 1
@@ -1502,10 +1514,14 @@ def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
                 })
             summary["requested"] += len(group)
             try:
-                result = call_llm_json(
-                    base_url, api_key, model, _build_llm_prompt(items, local=local),
+                llm_kwargs = dict(
                     timeout=max(3, min(LLM_TIMEOUT_SECONDS, int(deadline - time.time()))),
                     error_sink=error_sink, deadline=deadline)
+                if custom_rules:
+                    llm_kwargs["custom_rules"] = custom_rules
+                result = call_llm_json(
+                    base_url, api_key, model, _build_llm_prompt(items, local=local),
+                    **llm_kwargs)
             except Exception:
                 # a broken provider answer must never kill the whole video run
                 unanswered.extend(group)
@@ -1554,7 +1570,11 @@ def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
                     unanswered.append((index, cache_text))
                     continue
                 candidates[index]["llm"] = verdict
-                save_llm_verdict(model, cache_text, verdict, provider=base_url)
+                if custom_rules:
+                    save_llm_verdict(model, cache_text, verdict, provider=base_url,
+                                     custom_rules=custom_rules)
+                else:
+                    save_llm_verdict(model, cache_text, verdict, provider=base_url)
                 summary["evaluated"] += 1
         return unanswered
 
@@ -3476,7 +3496,7 @@ PRESETS_FILE = os.path.join(CURRENT_DIR, "presets.json")
 PRESET_FIELDS = (
     "clip_format", "crop_offset", "layout_mode", "webcam_pos", "webcam_height_pct",
     "webcam_zoom", "webcam_face_center", "webcam_offset_x", "webcam_offset_y",
-    "subtitle_style", "subtitle_font_size", "margin_v",
+    "subtitle_style", "subtitle_font_size", "margin_v", "uniquify", "burn_hook_title",
 )
 # Type of each field is taken from the widget default, so a hand-edited file cannot feed
 # a string into a slider or a bool into a dropdown.
@@ -3493,6 +3513,8 @@ PRESET_FALLBACKS = {
     "subtitle_style": DEFAULT_SUBTITLE_STYLE,
     "subtitle_font_size": 68,
     "margin_v": 420,
+    "uniquify": False,
+    "burn_hook_title": False,
 }
 
 
@@ -3632,23 +3654,8 @@ def preset_update(presets, selected=None, clear_selection=False):
     return gr.update(choices=names, value=selected)
 
 
-def ui_save_preset(name, clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
-                   webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
-                   subtitle_style, subtitle_font_size, margin_v):
-    presets, status = save_preset(name, {
-        "clip_format": clip_format,
-        "crop_offset": crop_offset,
-        "layout_mode": layout_mode,
-        "webcam_pos": webcam_pos,
-        "webcam_height_pct": webcam_height_pct,
-        "webcam_zoom": webcam_zoom,
-        "webcam_face_center": webcam_face_center,
-        "webcam_offset_x": webcam_offset_x,
-        "webcam_offset_y": webcam_offset_y,
-        "subtitle_style": subtitle_style,
-        "subtitle_font_size": subtitle_font_size,
-        "margin_v": margin_v,
-    })
+def ui_save_preset(name, *values):
+    presets, status = save_preset(name, dict(zip(PRESET_FIELDS, values)))
     return preset_update(presets, str(name or "").strip()), status
 
 
@@ -3925,13 +3932,15 @@ def _exclusive_run(task):
 def render_review_selection(selected, clip_format, crop_offset, layout_mode, webcam_pos,
                             webcam_height_pct, webcam_zoom, webcam_face_center, webcam_offset_x,
                             webcam_offset_y, subtitle_style, subtitle_font_size, margin_v,
-                            dictionary_text, profile_label, request: gr.Request):
+                            dictionary_text, profile_label, uniquify=False, burn_hook_title=False,
+                            custom_rules="", post_template="", request: gr.Request = None):
     try:
         session = _review_session(request)
         settings = snapshot_render_settings(
             clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
             webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
-            subtitle_font_size, margin_v, dictionary_text, profile_label)
+            subtitle_font_size, margin_v, dictionary_text, profile_label, uniquify,
+            burn_hook_title, custom_rules, post_template)
         job = _REVIEW_JOBS.get(session)
     except ValueError as error:
         yield "⚠️ " + html.escape(str(error)), []
@@ -4016,13 +4025,15 @@ def shift_history_clip(edge, delta, request: gr.Request):
 def rerender_history_clip(clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
                           webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
                           subtitle_style, subtitle_font_size, margin_v, dictionary_text,
-                          profile_label, request: gr.Request):
+                          profile_label, uniquify=False, burn_hook_title=False,
+                          custom_rules="", post_template="", request: gr.Request = None):
     try:
         session = _review_session(request)
         settings = snapshot_render_settings(
             clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
             webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
-            subtitle_font_size, margin_v, dictionary_text, profile_label)
+            subtitle_font_size, margin_v, dictionary_text, profile_label, uniquify,
+            burn_hook_title, custom_rules, post_template)
         _HISTORY_JOBS.get(session)
     except ValueError as error:
         yield "⚠️ %s Сначала нажмите «Загрузить для правки»." % html.escape(str(error)), []
@@ -4108,8 +4119,13 @@ def _render_karaoke_text(lines, accent_index, preset):
 
 
 def create_ass_subtitles(words, start_t, end_t, output_ass_path, margin_v=420, target_w=1080,
-                         target_h=1920, style_name=None, font_size=None):
-    """Builds a karaoke ASS file: 1-2 short lines per phrase, the spoken word highlighted."""
+                         target_h=1920, style_name=None, font_size=None,
+                         hook_title: str = "", burn_hook_title: bool = False):
+    """Builds a karaoke ASS file: 1-2 short lines per phrase, the spoken word highlighted.
+
+    With burn_hook_title the LLM clip title is also drawn in the upper part of the frame
+    as a bold centred hook for the first four seconds (or the whole clip if shorter).
+    """
     preset = SUBTITLE_PRESETS.get(style_name) or SUBTITLE_PRESETS[DEFAULT_SUBTITLE_STYLE]
 
     clip_words = corrected_words([w for w in words if w["end"] > start_t and w["start"] < end_t],
@@ -4125,6 +4141,17 @@ def create_ass_subtitles(words, start_t, end_t, output_ass_path, margin_v=420, t
     max_chars = int(usable_width / max(8.0, 0.60 * scaled_fontsize))
     max_chars = max(12, min(22, max_chars))
 
+    hook_text = _ass_escape_text(str(hook_title or "").strip().upper())
+    hook_enabled = bool(burn_hook_title and hook_text)
+    hook_style = ""
+    if hook_enabled:
+        hook_margin = max(20, int(round(120 * scale_factor)))
+        hook_style = (
+            f"Style: HookTitle,{preset['font']},{scaled_fontsize},{preset['primary']},"
+            f"{preset['primary']},&H00000000,&H90000000,-1,0,0,0,100,100,0,0,3,4,2,8,"
+            f"40,40,{hook_margin},1"
+        )
+
     ass_header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {target_w}
@@ -4135,12 +4162,19 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,{preset["font"]},{scaled_fontsize},{preset["primary"]},{preset["primary"]},&H00000000,&H50000000,-1,0,0,0,100,100,0,0,1,{preset["outline_width"]},{preset["shadow"]},2,30,30,{scaled_margin_v},1
+{hook_style}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     clip_duration = end_t - start_t
     events = []
+    if hook_enabled:
+        hook_end = min(4.0, max(0.0, clip_duration))
+        events.append(
+            f"Dialogue: 0,{format_ass_timestamp(0.0)},{format_ass_timestamp(hook_end)},"
+            f"HookTitle,,0,0,0,,{hook_text}"
+        )
 
     for phrase in _group_subtitle_phrases(clip_words, max_chars):
         lines = _wrap_phrase_lines(phrase, max_chars)
@@ -4256,6 +4290,7 @@ def render_clip_ffmpeg(
     webcam_offset_x: float = 0.0,
     webcam_offset_y: float = 0.0,
     webcam_face_center: bool = False,
+    uniquify: bool = False,
     progress_cb=None
 ):
     """Renders formatted clip with optional horizontal tracking, streamer webcam layout, and burned-in ASS subtitles using FFmpeg."""
@@ -4265,7 +4300,24 @@ def render_clip_ffmpeg(
     has_audio = probe_has_audio(video_path)
     # one continuous take: loudnorm is measured on the untouched source and applied as -af
     loudnorm = build_loudnorm_filter(measure_loudness(video_path, start_t, end_t)) if has_audio else ""
-    audio_args = ["-af", loudnorm] if has_audio else []
+    # Per-clip invisible jitter: each export gets slightly different geometry, speed and
+    # colour, so repeated uploads are not byte-identical while staying visually the same.
+    uniq_suffix = ""
+    uniq_speed = None
+    if uniquify:
+        zoom = random.uniform(1.015, 1.035)
+        uniq_speed = random.uniform(1.01, 1.025)
+        contrast = random.uniform(1.01, 1.04)
+        saturation = random.uniform(1.01, 1.05)
+        uniq_suffix = (
+            f",scale=iw*{zoom:.5f}:ih*{zoom:.5f},crop=iw/{zoom:.5f}:ih/{zoom:.5f},"
+            f"eq=contrast={contrast:.4f}:saturation={saturation:.4f},"
+            f"noise=alls=2:allf=t+u,setpts=PTS/{uniq_speed:.5f}"
+        )
+    audio_filter = loudnorm
+    if has_audio and uniq_speed is not None:
+        audio_filter = ((audio_filter + ",") if audio_filter else "") + "atempo=%.5f" % uniq_speed
+    audio_args = ["-af", audio_filter] if has_audio else []
 
     encoder_args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
                     "-c:a", "aac", "-b:a", "192k"]
@@ -4318,7 +4370,7 @@ def render_clip_ffmpeg(
         main_frame = (f"[0:v]scale={target_w}:{main_h}:"
                       f"force_original_aspect_ratio=decrease,setsar=1[main]")
         compose = (f"[bg][main]overlay=0:(H-h)/2[comp];"
-                   f"[comp]subtitles='{escaped_ass}'[v]")
+                   f"[comp]subtitles='{escaped_ass}'{uniq_suffix}[v]")
 
         filter_complex_str = ";".join((background, main_frame, compose))
 
@@ -4347,7 +4399,7 @@ def render_clip_ffmpeg(
                      f"scale={main_size}:{main_size},setsar=1[main]")
         compose = (f"[bg][webcam]overlay=0:0[withcam];"
                    f"[withcam][main]overlay=0:{webcam_h + SEPARATOR_HEIGHT}[comp];"
-                   f"[comp]subtitles='{escaped_ass}'[v]")
+                   f"[comp]subtitles='{escaped_ass}'{uniq_suffix}[v]")
 
         filter_complex_str = ";".join((webcam_crop, background, main_crop, compose))
 
@@ -4376,7 +4428,7 @@ def render_clip_ffmpeg(
                      f"pad={target_w}:{main_h + SEPARATOR_HEIGHT}:0:{SEPARATOR_HEIGHT}"
                      f":color={SEPARATOR_COLOR}[main]")
         vstack_subs = (f"[webcam][main]vstack=inputs=2,setsar=1[stacked];"
-                       f"[stacked]subtitles='{escaped_ass}'[v]")
+                       f"[stacked]subtitles='{escaped_ass}'{uniq_suffix}[v]")
 
         filter_complex_str = ";".join((webcam_crop, main_crop, vstack_subs))
 
@@ -4401,7 +4453,7 @@ def render_clip_ffmpeg(
         else:
             crop_scale_filter = f"crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='{x_expr}':y='(ih-oh)/2',scale={target_w}:{target_h},setsar=1"
 
-        vf_filter = f"{crop_scale_filter},subtitles='{escaped_ass}'"
+        vf_filter = f"{crop_scale_filter},subtitles='{escaped_ass}'{uniq_suffix}"
 
         cmd = [
             FFMPEG_BIN, "-y",
@@ -4514,12 +4566,16 @@ def _recipe_dir():
 
 def snapshot_render_settings(clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
                              webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
-                             subtitle_style, subtitle_font_size, margin_v, dictionary_text, profile_label):
+                             subtitle_style, subtitle_font_size, margin_v, dictionary_text, profile_label,
+                             uniquify=False, burn_hook_title=False, custom_rules="", post_template=""):
     settings = _normalise_preset(dict(zip(PRESET_FIELDS, [
         clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
-        webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size, margin_v])))
+        webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size,
+        margin_v, uniquify, burn_hook_title])))
     settings["rules"] = parse_dictionary(dictionary_text)
     settings["profile"] = CONTENT_PROFILE_LABELS.get(profile_label, DEFAULT_PROFILE)
+    settings["custom_rules"] = str(custom_rules or "").strip()
+    settings["post_template"] = str(post_template or "")
     return settings
 
 
@@ -4560,7 +4616,10 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
             create_ass_subtitles(words=job["words"], start_t=clip["start"], end_t=clip["end"],
                                  output_ass_path=ass_file, margin_v=settings["margin_v"],
                                  target_w=target_w, target_h=target_h,
-                                 style_name=settings["subtitle_style"], font_size=settings["subtitle_font_size"])
+                                 style_name=settings["subtitle_style"],
+                                 font_size=settings["subtitle_font_size"],
+                                 hook_title=clip.get("title", ""),
+                                 burn_hook_title=settings.get("burn_hook_title", False))
             prefix = "clip_%d_score%s" % (index, clip["score"])
             title = _ascii_slug(clip.get("title", ""))
             if title:
@@ -4568,13 +4627,25 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
             output = get_unique_output_path(output_dir, prefix=prefix, extension=".mp4")
             geometry = {key: settings[key] for key in (
                 "clip_format", "crop_offset", "layout_mode", "webcam_pos", "webcam_height_pct",
-                "webcam_zoom", "webcam_offset_x", "webcam_offset_y", "webcam_face_center")}
+                "webcam_zoom", "webcam_offset_x", "webcam_offset_y", "webcam_face_center",
+                "uniquify")}
             render_clip_ffmpeg(video_path=job["working_video"], start_t=clip["start"], end_t=clip["end"],
                                ass_path=ass_file, output_mp4=output, progress_cb=clip_progress, **geometry)
+            post_text = "\n\n".join(part for part in (
+                str(clip.get("title") or "").strip(),
+                str(settings.get("post_template") or "").strip()) if part)
+            if post_text:
+                try:
+                    with open(os.path.splitext(output)[0] + ".txt", "w",
+                              encoding="utf-8") as handle:
+                        handle.write(post_text + "\n")
+                except OSError:
+                    pass                     # the MP4 is already rendered; the post is optional
             result = dict(path=output, score=clip["score"], index=index,
                           duration=round(clip["end"] - clip["start"], 1), title=clip.get("title", ""),
                           start=clip["start"], end=clip["end"], format=clip_format,
-                          mode=job["mode"], profile=settings.get("profile", job["profile"]))
+                          mode=job["mode"], profile=settings.get("profile", job["profile"]),
+                          post_text=post_text)
             results.append(result)
             try:
                 if os.path.isfile(output) and job.get("fingerprint"):
@@ -4625,6 +4696,8 @@ def process_video(
     llm_model="",
     llm_base_url="",
     llm_key_input="",
+    uniquify=False,
+    burn_hook_title=False,
     progress=gr.Progress()
 ):
     """Main pipeline handling video processing step by step with optional manual time range restriction.
@@ -4650,6 +4723,8 @@ def process_video(
     language_label = str(whisper_language or "").strip()
     use_llm = bool(use_llm)
     webcam_face_center = bool(webcam_face_center)
+    uniquify = bool(uniquify)
+    burn_hook_title = bool(burn_hook_title)
 
     STOP_EVENT.clear()
     
@@ -4915,7 +4990,8 @@ def process_video(
                     lambda: apply_llm_scores(
                         {"base_url": base_url, "api_key": api_key, "model": model,
                          "label": llm_label, "local": local_endpoint,
-                         "range_start": extract_start},
+                         "range_start": extract_start,
+                         "custom_rules": getattr(run, "custom_rules", "")},
                         shortlist, status_cb=on_llm_status),
                     lambda elapsed: emit_step(
                         3, "🤖", "LLM-отбор лучших моментов (%s)" % llm_label,
@@ -5040,9 +5116,12 @@ def process_video(
 
         settings = {key: value for key, value in zip(PRESET_FIELDS, [
             clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
-            webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size, margin_v])}
+            webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size,
+            margin_v, uniquify, burn_hook_title])}
         settings["rules"] = dict(getattr(run, "rules", {}))
         settings["profile"] = getattr(run, "profile", DEFAULT_PROFILE)
+        settings["custom_rules"] = getattr(run, "custom_rules", "")
+        settings["post_template"] = getattr(run, "post_template", "")
         job = dict(source=raw_path, working_video=working_video, temp_dir=temp_dir, words=words,
                    fingerprint=fingerprint, minimum=range_min_limit, maximum=effective_duration,
                    clips=[dict(clip) for clip in clips_meta], settings=settings,
@@ -5140,6 +5219,15 @@ def create_clips_feed_html(clips, clip_format: str = "9:16", status: str = ""):
         duration = html.escape(str(clip["duration"]))
         title_html = '<span class="bc-clip-name">%s</span>' % clip_title if clip_title else ""
         mode_html = '<span class="bc-clip-mode">%s</span>' % clip_mode if clip_mode else "<span></span>"
+        post_text = html.escape(str(clip.get("post_text") or "").strip())
+        post_html = ""
+        if post_text:
+            post_html = f"""
+            <div class="bc-post">
+                <pre class="bc-post-text">{post_text}</pre>
+                <button type="button" class="bc-copy"
+                        onclick="navigator.clipboard.writeText(this.parentElement.querySelector('.bc-post-text').innerText); this.textContent='✅ Скопировано'; setTimeout(() => this.textContent='📋 Копировать', 1500);">📋 Копировать</button>
+            </div>"""
         cards_html.append(f"""
         <article class="bc-clip-card" data-clip-id="{card_id}">
             <header class="bc-clip-head">
@@ -5154,7 +5242,7 @@ def create_clips_feed_html(clips, clip_format: str = "9:16", status: str = ""):
             </header>
             <div class="bc-video-shell">
                 <video src="{rel_path}" preload="none" controls style="{v_style} width: auto; border-radius: 12px;"></video>
-            </div>
+            </div>{post_html}
             <footer class="bc-clip-foot">
                 {mode_html}
                 <a class="bc-download" href="{rel_path}" download="{filename}">📥 Скачать MP4</a>
@@ -5735,6 +5823,37 @@ body, .gradio-container {
     transform: translateY(-1px);
     box-shadow: 0 16px 34px -14px rgba(34, 211, 238, 0.6);
 }
+.bc-post {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid #1f2937;
+    background: #0b0f19;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.bc-post-text {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: 'Inter', 'Segoe UI', sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    color: #cbd5e1;
+}
+.bc-copy {
+    align-self: flex-start;
+    padding: 6px 12px;
+    border-radius: 9px;
+    border: 1px solid #334155;
+    background: #111827;
+    color: #e2e8f0;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+}
+.bc-copy:hover { border-color: #6366f1; color: #fff; }
 #pipeline-status { position: sticky; top: 8px; z-index: 2; }
 #live-clips video { max-width: 100%; }
 @media (max-width: 800px) {
@@ -5901,6 +6020,12 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                                   "к противоположному; для «центра» 0 — посередине, 100 — у нижнего "
                                   "края; при автоцентре 0 — точно по лицу")
                         )
+                        uniquify = gr.Checkbox(
+                            value=False,
+                            label="Умная уникализация клипов",
+                            info=("Каждый клип получает свой незаметный зум, скорость, цвет и шум — "
+                                  "повторные загрузки не совпадают побайтово")
+                        )
                     with gr.Group(elem_classes=["sub-card"]):
                         gr.Markdown("👁 Контроль кадра", elem_classes=["panel-title"])
                         with gr.Row():
@@ -6009,6 +6134,20 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             info=("По строке «ошибка -> исправление». Меняет только текст субтитров; "
                                   "исправления подмешиваются в подсказку Whisper (новый анализ)")
                         )
+                        burn_hook_title = gr.Checkbox(
+                            value=False,
+                            label="Заголовок-хук LLM в кадре",
+                            info=("Первые 4 секунды клипа вверху по центру показывается заголовок "
+                                  "от нейросети (нужен LLM-отбор с заголовками)")
+                        )
+                        post_template = gr.Textbox(
+                            value="",
+                            lines=3,
+                            label="Шаблон описания поста",
+                            placeholder="Подпишитесь на канал! #шортс #стрим",
+                            info=("Добавляется под заголовком клипа в .txt рядом с MP4 "
+                                  "и в карточке с кнопкой копирования")
+                        )
                     with gr.Group(elem_classes=["sub-card"]):
                         gr.Markdown("🎬 Перед рендером", elem_classes=["panel-title"])
                         review_enabled = gr.Checkbox(
@@ -6050,6 +6189,15 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                             value=bool(llm_api_key(DEFAULT_LLM_PROVIDER)),
                             label="Умный LLM-отбор моментов",
                             info="Оценка батчами в пределах бюджета: отсев рекламы, хук, заголовки клипов"
+                        )
+                        llm_custom_rules = gr.Textbox(
+                            value="",
+                            lines=4,
+                            label="Особые правила для LLM",
+                            placeholder=("например: сильнее любим эмоциональные моменты; "
+                                         "не предлагать политику и ссоры; заголовки до 40 символов"),
+                            info=("Добавляются в конец системной инструкции; смена правил "
+                                  "сбрасывает кэш оценок LLM")
                         )
                     llm_provider.change(
                         fn=llm_provider_fields,
@@ -6119,7 +6267,8 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
     # an invalid dictionary raises here, so .success never starts the analysis
     workflow_event = profile_event.success(
         fn=prepare_workflow_options,
-        inputs=[review_enabled, dictionary_text], outputs=[], queue=True
+        inputs=[review_enabled, dictionary_text, llm_custom_rules, post_template],
+        outputs=[], queue=True
     )
     cut_event = workflow_event.success(
         fn=process_video,
@@ -6148,7 +6297,9 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             llm_provider,
             llm_model,
             llm_base_url,
-            llm_key_input
+            llm_key_input,
+            uniquify,
+            burn_hook_title
         ],
         outputs=[pipeline_payload, file_output]
     )
@@ -6159,7 +6310,8 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
     render_settings = [clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
                        webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
                        subtitle_style, subtitle_font_size, margin_v, dictionary_text,
-                       content_profile]
+                       content_profile, uniquify, burn_hook_title, llm_custom_rules,
+                       post_template]
     cut_event.then(fn=show_review,
                    outputs=[review_selection, review_current, review_status, review_player])
     review_current.change(fn=review_preview, inputs=[review_current], outputs=[review_player],
@@ -6210,7 +6362,9 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             webcam_offset_y,
             subtitle_style,
             subtitle_font_size,
-            margin_v
+            margin_v,
+            uniquify,
+            burn_hook_title
         ],
         outputs=[preset_dropdown, preset_status, preset_confirm]
     )
@@ -6237,6 +6391,8 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             subtitle_style,
             subtitle_font_size,
             margin_v,
+            uniquify,
+            burn_hook_title,
             content_profile,
             preset_status
         ]
@@ -6244,7 +6400,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
 
     preset_widgets = [clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
                       webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
-                      subtitle_style, subtitle_font_size, margin_v]
+                      subtitle_style, subtitle_font_size, margin_v, uniquify, burn_hook_title]
     builtin_apply.click(fn=ui_apply_builtin, inputs=[builtin_dropdown],
                         outputs=preset_widgets + [content_profile, preset_status])
 

@@ -103,16 +103,20 @@ class LlmCacheKeyTests(unittest.TestCase):
     def test_prompt_change_changes_the_key(self):
         path_before = app._llm_cache_path("model-a", "текст", "https://a.example/v1")
         original_prompt = app.LLM_SYSTEM_PROMPT
-        original_signature = app._PROMPT_SIGNATURE
         try:
             app.LLM_SYSTEM_PROMPT = original_prompt + "\nновая инструкция"
-            app._PROMPT_SIGNATURE = ""
             path_after = app._llm_cache_path("model-a", "текст", "https://a.example/v1")
         finally:
             app.LLM_SYSTEM_PROMPT = original_prompt
-            app._PROMPT_SIGNATURE = original_signature
         self.assertNotEqual(path_before, path_after,
                             "смена промпта должна инвалидировать кеш вердиктов")
+
+    def test_custom_rules_change_the_key(self):
+        base = app._llm_cache_path("model-a", "текст", "https://a.example/v1")
+        stricter = app._llm_cache_path("model-a", "текст", "https://a.example/v1",
+                                       "не брать политику")
+        self.assertNotEqual(base, stricter,
+                            "смена правил пользователя должна инвалидировать кеш")
 
     def test_roundtrip(self):
         text = "уникальный текст %s" % uuid.uuid4().hex
