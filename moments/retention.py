@@ -3,23 +3,25 @@
 Four styles share one renderer API:
 
 ``rings``       — a ball bouncing inside 5–6 rotating neon rings with gaps;
-``tunnel``      — the ball eats 26–30 dense concentric rings from the inside out;
-``countdown``   — one big arena ring and a bouncy counter that decrements on every hit;
-``multiplier``  — balls trapped in a closed arena bounce off 7–8 arcs and split on
-                  x2/x3/x4 chips; a stained-glass sheet covers the right half and
-                  cracks, then falls away shard by shard under ball impacts.
+``tunnel``      — the ball eats 28–30 dense concentric rings from the inside out;
+``countdown``   — a thick granular donut and a big counter (550 -> 0) that
+                  decrements every time the ball bites a fresh piece of the wall;
+``multiplier``  — balls trapped in a closed arena bounce off 6–7 warm arcs and
+                  split on x2/x3/x4 chips; a smooth stained-glass sheet covers the
+                  right half and cracks, then falls away shard by shard.
 
 Every style fills the whole panel: the outer radius is 90% of the shortest side
 (``R_max = 0.45 * min(width, height)``), and the background is pure black.
 
-Frames are drawn with OpenCV when available and with Pillow otherwise, then piped as
-rawvideo into FFmpeg. Encoding through FFmpeg keeps Windows builds without an OpenCV
-H.264 codec working: only libx264 is required.
+Frames are rasterised on the GPU with ``moderngl`` (SDF primitives + HDR bloom)
+when an OpenGL 3.3 context is available; OpenCV/Pillow renderers are the CPU
+fallback.  The result is piped as rawvideo into FFmpeg, so only libx264 is needed.
 """
 
 import math
 import os
 import subprocess
+import threading
 from functools import lru_cache
 
 import numpy as np
@@ -44,14 +46,28 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 RETENTION_STYLES = {
     "rings": "Шарик в кольцах (классика)",
-    "tunnel": "Тоннель из 25 колец (пожиратель)",
-    "countdown": "Счетчик отскоков (500 -> 0)",
+    "tunnel": "Тоннель из 28 колец (пожиратель)",
+    "countdown": "Счетчик отскоков (550 -> 0)",
     "multiplier": "Чаша дуг с множителями (x2 / x3)",
 }
 DEFAULT_RETENTION_STYLE = "rings"
 
-TUNNEL_STOPS = ((255, 255, 255), (0, 229, 255), (255, 64, 220),
-                (255, 92, 92), (255, 171, 64))
+RETENTION_FPS = 60
+MAX_MULTIPLIER_BALLS = 28
+MULTIPLIER_BOUNCE = 0.93
+MULTIPLIER_ARC_COLORS = (
+    (255, 201, 74),      # gold
+    (255, 137, 66),      # orange
+    (255, 96, 176),      # pink
+    (211, 132, 255),     # lilac
+    (255, 221, 128),     # warm light
+    (255, 112, 96),      # coral
+    (255, 168, 220),     # rose
+)
+
+# inner rings are white / icy cyan, outer ones burn red / coral
+TUNNEL_STOPS = ((255, 255, 255), (150, 244, 255), (64, 210, 255),
+                (255, 86, 150), (255, 62, 62), (255, 106, 82))
 
 
 def retention_style_key(style) -> str:
@@ -126,23 +142,22 @@ def _make_rings(rng, min_dim):
 
 
 def _make_tunnel(rng, min_dim):
-    """26–30 dense thin rings filling R_max, with a spiralling gap offset."""
-    count = int(rng.integers(26, 31))
+    """28–30 dense thin rings from 0.22 R_max to R_max, with a spiralling gap."""
+    count = int(rng.integers(28, 31))
     r_max = min_dim * 0.45
-    inner = r_max * rng.uniform(0.14, 0.18)
+    inner = r_max * 0.22
     outer = r_max
     step = (outer - inner) / max(1, count - 1)
-    spiral = float(rng.uniform(8.0, 14.0))       # degrees per ring -> spiral corridor
+    spiral = float(rng.uniform(9.0, 14.0))       # fixed degrees per ring -> spiral corridor
     gap_base = float(rng.uniform(0.0, 360.0))
-    speed = float(rng.uniform(18.0, 40.0))       # one speed keeps the spiral aligned
     rings = []
     for index in range(count):
         position = index / float(max(1, count - 1))
         rings.append({
             "radius": inner + step * index,
             "gap_base": (gap_base + spiral * index) % 360.0,
-            "gap_width": float(rng.uniform(50.0, 58.0)),
-            "speed": speed,
+            "gap_width": 60.0,
+            "speed": 0.0,                        # the spiral itself is fixed, like the reference
             "color": _gradient(TUNNEL_STOPS, position),
             "gap_center": 0.0,
         })
@@ -362,37 +377,92 @@ def _draw_rings_scene(width, height, cx, cy, rings, ball, trail, particles, ball
 
 # --- countdown --------------------------------------------------------------
 
+COUNTDOWN_START = 550
+
+
 def _make_countdown_ring(rng, min_dim):
+    outer = min_dim * 0.45                      # R_max: the donut reaches the arena edge
     return {
-        "radius": min_dim * 0.45,          # R_max: the ring fills the whole panel
-        "gap_base": float(rng.uniform(0.0, 360.0)),
-        "gap_width": 35.0,
-        "speed": float(rng.uniform(30.0, 60.0) * (1 if rng.random() < 0.5 else -1)),
-        "color": NEON[int(rng.integers(0, len(NEON)))],
-        "gap_center": 0.0,
+        "outer": outer,
+        "inner": outer * 0.48,                  # empty centre where the ball starts
+        "radius": outer,                        # backwards-compatible alias
+        "color": (150, 255, 120),               # bright acid green, like the reference
+        "light": (235, 255, 220),
     }
+
+
+def _countdown_mask(width, height, ring):
+    """Boolean ring mask: True where the granular wall is still intact."""
+    cx, cy = width / 2.0, height / 2.0
+    yy, xx = np.ogrid[:height, :width]
+    distance = np.hypot(xx - cx, yy - cy)
+    mask = (distance >= ring["inner"]) & (distance <= ring["outer"])
+    return np.ascontiguousarray(mask)
+
+
+def _erase_countdown(mask, x, y, radius):
+    """Erase a circular bite from the ring mask; returns how many pixels were eaten."""
+    height, width = mask.shape[:2]
+    x0 = max(0, int(math.floor(x - radius)))
+    x1 = min(width, int(math.ceil(x + radius)) + 1)
+    y0 = max(0, int(math.floor(y - radius)))
+    y1 = min(height, int(math.ceil(y + radius)) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return 0
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    disk = (xx - x) ** 2 + (yy - y) ** 2 <= radius * radius
+    crop = mask[y0:y1, x0:x1]
+    eaten = int(np.count_nonzero(crop & disk))
+    crop[disk] = False
+    return eaten
+
+
+def _countdown_sparks(ball, rng, color):
+    """8–10 short-lived bright sparks thrown away from the bite."""
+    sparks = []
+    for _ in range(int(rng.integers(8, 11))):
+        angle = rng.uniform(0.0, 2.0 * math.pi)
+        speed = rng.uniform(70.0, 260.0)
+        life = float(rng.uniform(0.25, 0.55))
+        sparks.append({
+            "x": ball["x"], "y": ball["y"],
+            "vx": math.cos(angle) * speed, "vy": math.sin(angle) * speed,
+            "life": life, "total": life, "color": color,
+        })
+    return sparks
 
 
 def _reset_countdown_round(state, rng, cx, cy, min_dim):
     state["ring"] = _make_countdown_ring(rng, min_dim)
-    state["count"] = int(rng.integers(350, 501))
-    state["ball_r"] = max(3.0, min_dim * 0.02)
-    _reset_ball(state["ball"], rng, cx, cy, min_dim)
+    state["count"] = COUNTDOWN_START
+    state["ball_r"] = max(3.0, min_dim * 0.024)
+    state["round_id"] = int(state.get("round_id", 0)) + 1
+    state["cache_token"] = float(rng.random())
+    state["mask"] = _countdown_mask(state["width"], state["height"], state["ring"])
+    state["mask_revision"] = int(state.get("mask_revision", 0)) + 1
+    state["mask_true"] = int(np.count_nonzero(state["mask"]))
+    state["erased"] = []
+    state["erased_new"] = []
+    state["ball"].update({"x": cx, "y": cy, "vx": 0.0, "vy": 0.0})
+    speed = min_dim * float(rng.uniform(0.62, 0.82))
+    angle = float(rng.uniform(0.0, 2.0 * math.pi))
+    state["ball"]["vx"] = math.cos(angle) * speed
+    state["ball"]["vy"] = math.sin(angle) * speed
     state["trail"].clear()
     state["particles"].clear()
     state["flashes"].clear()
     state["contact"] = False
     state["speed_boost"] = 1.0
-    state["color_index"] = 0
 
 
 def _simulate_countdown(width, height, frames, fps, rng):
     cx, cy = width / 2.0, height / 2.0
     min_dim = float(min(width, height))
-    state = {"ball": {"x": cx, "y": cy, "vx": 0.0, "vy": 0.0},
+    state = {"width": width, "height": height,
+             "ball": {"x": cx, "y": cy, "vx": 0.0, "vy": 0.0},
              "trail": [], "particles": [], "flashes": []}
     _reset_countdown_round(state, rng, cx, cy, min_dim)
-    gravity = min_dim * 0.9
+    gravity = min_dim * 0.30
     dt = 1.0 / max(1, fps)
     substeps = 2
 
@@ -400,7 +470,6 @@ def _simulate_countdown(width, height, frames, fps, rng):
         seconds = frame_index * dt
         for _ in range(substeps):
             ring = state["ring"]
-            _advance_rings([ring], seconds)
             ball = state["ball"]
             step = dt / substeps
             boost = state["speed_boost"]
@@ -409,160 +478,300 @@ def _simulate_countdown(width, height, frames, fps, rng):
             ball["y"] += ball["vy"] * step * boost
             dx, dy = ball["x"] - cx, ball["y"] - cy
             distance = math.hypot(dx, dy)
-            limit = ring["radius"] - state["ball_r"]
-            if distance < limit * 0.97 or distance <= 0.0:
-                state["contact"] = False
-                continue
-            angle = math.degrees(math.atan2(dy, dx)) % 360.0
-            if _in_gap(angle, ring):
-                state["particles"].extend(_burst(ball, rng, ring["color"]))
-                _reset_countdown_round(state, rng, cx, cy, min_dim)
+            if distance <= 1e-6:
                 continue
             nx, ny = dx / distance, dy / distance
-            ball["x"] = cx + nx * limit
-            ball["y"] = cy + ny * limit
-            normal = ball["vx"] * nx + ball["vy"] * ny
-            if normal > 0.0:
-                ball["vx"] -= 2.0 * normal * nx
-                ball["vy"] -= 2.0 * normal * ny
-            if not state["contact"]:
-                state["contact"] = True
-                state["count"] = max(0, state["count"] - 1)
-                state["speed_boost"] = min(1.8, boost * 1.015)
-                state["color_index"] = (state["color_index"] + 1) % len(NEON)
-                # a handful of glowing dots left on the rim at the impact point
-                impact_x = ball["x"] + nx * state["ball_r"]
-                impact_y = ball["y"] + ny * state["ball_r"]
-                tangent = math.atan2(ny, nx) + math.pi * 0.5
-                for _ in range(int(rng.integers(6, 10))):
-                    drift = rng.uniform(-1.0, 1.0) * rng.uniform(20.0, 90.0)
-                    life = float(rng.uniform(0.35, 0.7))
-                    state["flashes"].append({
-                        "x": impact_x + rng.uniform(-2.0, 2.0),
-                        "y": impact_y + rng.uniform(-2.0, 2.0),
-                        "vx": math.cos(tangent) * drift,
-                        "vy": math.sin(tangent) * drift,
-                        "life": life, "total": life, "color": ring["color"],
-                    })
+            ball_r = state["ball_r"]
+            inner_limit = ring["inner"] - ball_r
+            outer_limit = ring["outer"] - ball_r
+
+            if distance < inner_limit:
+                state["contact"] = False
+                continue
+
+            # The ball first meets the inner wall of the donut. Find the mask byte
+            # just in front of it: if that spot has already been eaten, the ball
+            # slips through the hole and can reach the outer rim.
+            probe = ring["inner"] + ball_r * 0.15
+            px = int(round(cx + nx * probe))
+            py = int(round(cy + ny * probe))
+            solid = (0 <= px < width and 0 <= py < height and state["mask"][py, px])
+
+            if distance >= inner_limit and solid and distance <= ring["inner"] + ball_r:
+                ball["x"] = cx + nx * inner_limit
+                ball["y"] = cy + ny * inner_limit
+                normal = ball["vx"] * nx + ball["vy"] * ny
+                if normal > 0.0:
+                    ball["vx"] -= 2.0 * normal * nx
+                    ball["vy"] -= 2.0 * normal * ny
+                # a little random deflection keeps the bite pattern lively
+                spin = math.radians(float(rng.uniform(-4.0, 4.0)))
+                cos_a, sin_a = math.cos(spin), math.sin(spin)
+                ball["vx"], ball["vy"] = (ball["vx"] * cos_a - ball["vy"] * sin_a,
+                                           ball["vx"] * sin_a + ball["vy"] * cos_a)
+                impact_x = cx + nx * ring["inner"]
+                impact_y = cy + ny * ring["inner"]
+                eaten = _erase_countdown(state["mask"], impact_x, impact_y,
+                                         ball_r * 1.7)
+                if eaten:
+                    state["mask_true"] -= eaten
+                    state["mask_revision"] += 1
+                    state["count"] = max(0, state["count"] - 1)
+                    state["speed_boost"] = min(1.8, boost * 1.01)
+                    state["erased"].append((impact_x, impact_y, ball_r * 1.7))
+                    state["erased_new"].append((impact_x, impact_y, ball_r * 1.7))
+                    state["flashes"].extend(
+                        _countdown_sparks(ball, rng, ring["color"]))
+                    state["particles"].extend(
+                        _countdown_sparks(ball, rng, ring["light"]))
                 if state["count"] == 0:
-                    state["particles"].extend(_burst(ball, rng, ring["color"]))
                     _reset_countdown_round(state, rng, cx, cy, min_dim)
+                continue
+
+            # Outer wall of the donut is the hard boundary of the arena.
+            if distance > outer_limit:
+                ball["x"] = cx + nx * outer_limit
+                ball["y"] = cy + ny * outer_limit
+                normal = ball["vx"] * nx + ball["vy"] * ny
+                if normal > 0.0:
+                    ball["vx"] -= 2.0 * normal * nx
+                    ball["vy"] -= 2.0 * normal * ny
+                ball["vx"] *= 0.995
+                ball["vy"] *= 0.995
         state["trail"].append((state["ball"]["x"], state["ball"]["y"]))
-        del state["trail"][:-18]
+        del state["trail"][:-34]
         state["particles"] = _decay_particles(state["particles"], gravity, dt)
         for flash in state["flashes"]:
             flash["x"] += flash["vx"] * dt
             flash["y"] += flash["vy"] * dt
-            flash["vx"] *= 0.96
-            flash["vy"] *= 0.96
+            flash["vx"] *= 0.95
+            flash["vy"] *= 0.95
             flash["life"] -= dt
         state["flashes"] = [flash for flash in state["flashes"] if flash["life"] > 0.0]
-        yield {"kind": "countdown", "ring": state["ring"],
+        ring = state["ring"]
+        coverage = (state["mask_true"] /
+                    max(1.0, math.pi * (ring["outer"] ** 2 - ring["inner"] ** 2)))
+        if coverage < 0.02:                    # the whole donut has been devoured
+            _reset_countdown_round(state, rng, cx, cy, min_dim)
+            ring = state["ring"]
+        yield {"kind": "countdown", "ring": dict(ring),
                "ball": dict(state["ball"]), "trail": list(state["trail"]),
                "particles": list(state["particles"]), "flashes": list(state["flashes"]),
                "ball_r": state["ball_r"], "count": state["count"],
-               "ball_color": NEON[state["color_index"]]}
+               "ball_color": (185, 245, 255),
+               "mask": state["mask"], "mask_revision": state["mask_revision"],
+               "mask_true": state["mask_true"], "ring_coverage": coverage,
+               "round_id": state["round_id"],
+               "erased": list(state["erased"]),
+               "erased_new": list(state["erased_new"])}
 
 
-def _draw_countdown_cv2(width, height, cx, cy, state):
-    frame = np.empty((height, width, 3), dtype=np.uint8)
-    frame[:] = BG
-    ring = state["ring"]
-    radius = max(4, int(round(ring["radius"])))
-    thickness = max(2, int(min(width, height) * 0.012))
-    center = (int(round(cx)), int(round(cy)))
-    start = (ring["gap_center"] + ring["gap_width"] * 0.5) % 360.0
-    span = 360.0 - ring["gap_width"]
-    cv2.ellipse(frame, center, (radius, radius), 0, start, start + span,
-                _shade(ring["color"], 0.30), thickness * 3, cv2.LINE_AA)
-    cv2.ellipse(frame, center, (radius, radius), 0, start, start + span,
-                _shade(ring["color"], 0.95), thickness, cv2.LINE_AA)
-    _draw_text(frame, str(state["count"]), (cx, cy),
-               int(min(width, height) * 0.36), (255, 255, 255), 0.82)
-    for flash in state["flashes"]:
-        fade = max(0.0, flash["life"] / flash["total"])
-        spot = (int(round(flash["x"])), int(round(flash["y"])))
-        glow = max(1, int(round(state["ball_r"] * (0.55 + 0.65 * fade))))
-        cv2.circle(frame, spot, glow, _shade(flash["color"], 0.35 + 0.35 * fade),
-                   -1, cv2.LINE_AA)
-        cv2.circle(frame, spot, max(1, int(round(glow * 0.45))),
-                   _shade(flash["color"], 0.95 + 0.45 * fade), -1, cv2.LINE_AA)
-    return _draw_balls_cv2(frame, state, cx, cy)
-
-
-def _draw_countdown_pil(width, height, cx, cy, state):
-    image = Image.new("RGB", (width, height), BG)
+@lru_cache(maxsize=8)
+def _countdown_grain_texture(outer, color, light):
+    """Dark granular donut: thousands of tiny glowing dots and tangential strokes."""
+    outer = max(8, int(round(outer)))
+    pad = 3
+    size = outer * 2 + pad * 2
+    center = size / 2.0
+    inner = outer * 0.48
+    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
+    aa = 1.6
+    yy, xx = np.ogrid[:size, :size]
+    radius = np.hypot(xx - center, yy - center)
+    ring_alpha = np.clip((radius - (inner - aa)) / (2 * aa), 0.0, 1.0) * \
+        np.clip(((outer + aa) - radius) / (2 * aa), 0.0, 1.0)
+    base = np.zeros((size, size, 4), dtype=np.uint8)
+    base[..., 0] = 0
+    base[..., 1] = 24
+    base[..., 2] = 8
+    base[..., 3] = (ring_alpha * 150).astype(np.uint8)
+    image = Image.fromarray(base)
+    draw = ImageDraw.Draw(image)
+    rng = np.random.default_rng(7)
+    green = np.array(color, dtype=np.float32)
+    bright = np.array(light, dtype=np.float32)
+    for _ in range(9000):
+        angle = float(rng.uniform(0.0, 2.0 * math.pi))
+        rr = float(inner + (outer - inner) * rng.uniform(0.02, 0.98))
+        x = center + math.cos(angle) * rr
+        y = center + math.sin(angle) * rr
+        mix = float(rng.uniform(0.0, 1.0)) ** 2.2
+        shade = tuple(int(v) for v in np.clip(green * (1 - mix) + bright * mix, 0, 255))
+        dot = 0.7 + float(rng.uniform(0.0, 1.2))
+        draw.ellipse((x - dot, y - dot, x + dot, y + dot),
+                     fill=shade + (int(rng.uniform(150, 255)),))
+    for _ in range(2400):                      # short tangential scratches
+        angle = float(rng.uniform(0.0, 2.0 * math.pi))
+        rr = float(inner + (outer - inner) * rng.uniform(0.02, 0.98))
+        length = float(rng.uniform(2.0, 7.0))
+        x0 = center + math.cos(angle) * rr
+        y0 = center + math.sin(angle) * rr
+        tangent = angle + math.pi * 0.5
+        x1 = x0 + math.cos(tangent) * length
+        y1 = y0 + math.sin(tangent) * length
+        shade = tuple(int(v) for v in green * float(rng.uniform(0.75, 1.25)))
+        draw.line([(x0, y0), (x1, y1)], fill=shade + (210,), width=1)
+    # trim the square back to a tight transparent-safe bbox
+    return np.array(image)
+
+
+_COUNTDOWN_IMAGE_CACHE = {}
+
+
+def _countdown_ring_rgba(width, height, cx, cy, state):
+    """Grain texture masked by the live erosion mask, cropped to the donut bbox."""
     ring = state["ring"]
-    radius = max(4, int(round(ring["radius"])))
-    thickness = max(2, int(min(width, height) * 0.012))
-    box = (cx - radius, cy - radius, cx + radius, cy + radius)
-    start = (ring["gap_center"] + ring["gap_width"] * 0.5) % 360.0
-    end = start + 360.0 - ring["gap_width"]
-    draw.arc(box, start, end, fill=_shade(ring["color"], 0.30), width=thickness * 3)
-    draw.arc(box, start, end, fill=_shade(ring["color"], 0.95), width=thickness)
-    for flash in state["flashes"]:
-        fade = max(0.0, flash["life"] / flash["total"])
-        glow = max(1.0, state["ball_r"] * (0.55 + 0.65 * fade))
-        draw.ellipse((flash["x"] - glow, flash["y"] - glow,
-                      flash["x"] + glow, flash["y"] + glow),
-                     fill=_shade(flash["color"], 0.35 + 0.35 * fade))
-        core = max(1.0, glow * 0.45)
-        draw.ellipse((flash["x"] - core, flash["y"] - core,
-                      flash["x"] + core, flash["y"] + core),
-                     fill=_shade(flash["color"], 0.95 + 0.45 * fade))
-    frame = np.array(image)
-    frame = _draw_balls_pil(frame, state, width, height)
-    return _draw_text(frame, str(state["count"]), (cx, cy),
-                      int(min(width, height) * 0.36), (255, 255, 255), 0.82)
+    outer = int(round(ring["outer"]))
+    x0 = max(0, int(cx - outer) - 3)
+    y0 = max(0, int(cy - outer) - 3)
+    x1 = min(width, int(cx + outer) + 4)
+    y1 = min(height, int(cy + outer) + 4)
+    if x1 <= x0 or y1 <= y0:
+        return None, (0, 0)
+    grain = _countdown_grain_texture(float(outer), tuple(ring["color"]),
+                                     tuple(ring["light"]))
+    gx0 = max(0, x0 - int(cx - outer) + 3)
+    gy0 = max(0, y0 - int(cy - outer) + 3)
+    gw, gh = x1 - x0, y1 - y0
+    crop = grain[gy0:gy0 + gh, gx0:gx0 + gw]
+    if crop.shape[0] != gh or crop.shape[1] != gw:
+        padded = np.zeros((gh, gw, 4), dtype=np.uint8)
+        padded[:crop.shape[0], :crop.shape[1]] = crop
+        crop = padded
+    key = (width, height, state.get("cache_token"),
+           state.get("round_id"), state.get("mask_revision"))
+    cached = _COUNTDOWN_IMAGE_CACHE.get(key)
+    if cached is not None:
+        return cached, (x0, y0)
+    mask = state.get("mask")
+    if mask is None:
+        mask_crop = np.ones((gh, gw), dtype=np.uint8) * 255
+    else:
+        mask_crop = (mask[y0:y1, x0:x1].astype(np.uint8) * 255)
+    image = crop.copy()
+    image[..., 3] = (image[..., 3].astype(np.uint16) * mask_crop // 255).astype(np.uint8)
+    if len(_COUNTDOWN_IMAGE_CACHE) > 4:
+        _COUNTDOWN_IMAGE_CACHE.clear()
+    _COUNTDOWN_IMAGE_CACHE[key] = image
+    return image, (x0, y0)
 
 
-def _draw_balls_cv2(frame, state, cx, cy):
+def _composite_rgba(frame, rgba, origin):
+    if rgba is None:
+        return frame
+    x0, y0 = origin
+    h, w = rgba.shape[:2]
+    x1, y1 = min(frame.shape[1], x0 + w), min(frame.shape[0], y0 + h)
+    if x1 <= x0 or y1 <= y0:
+        return frame
+    layer = rgba[:y1 - y0, :x1 - x0].astype(np.float32)
+    alpha = layer[..., 3:4] / 255.0
+    base = frame[y0:y1, x0:x1].astype(np.float32)
+    frame[y0:y1, x0:x1] = np.clip(
+        base * (1.0 - alpha) + layer[..., :3] * alpha, 0, 255).astype(np.uint8)
+    return frame
+
+
+def _draw_countdown_effects_cv2(frame, state, teardrop=True):
     ball_r = state["ball_r"]
-    color = state.get("ball_color", BALL_COLOR)
-    for index, (x, y) in enumerate(state["trail"]):
-        fade = (index + 1.0) / max(1, len(state["trail"]))
-        cv2.circle(frame, (int(round(x)), int(round(y))),
-                   max(1, int(round(ball_r * (0.28 + 0.5 * fade)))),
-                   _shade(color, 0.10 + 0.5 * fade), -1, cv2.LINE_AA)
+    color = state.get("ball_color", (185, 245, 255))
+    trail = state["trail"]
+    if teardrop and len(trail) > 1:
+        points = [(int(round(x)), int(round(y))) for x, y in trail]
+        for index in range(1, len(points)):
+            fade = index / float(len(points))
+            cv2.line(frame, points[index - 1], points[index],
+                     _shade(color, 0.10 + 0.62 * fade),
+                     max(1, int(round(ball_r * (0.18 + 0.9 * fade)))),
+                     cv2.LINE_AA)
+        head = points[-1]
+        cv2.circle(frame, head, max(1, int(round(ball_r * 2.1))),
+                   _shade(color, 0.4), -1, cv2.LINE_AA)
+    for spark in state.get("flashes", ()):
+        fade = max(0.0, spark["life"] / spark["total"])
+        spot = (int(round(spark["x"])), int(round(spark["y"])))
+        glow = max(1, int(round(ball_r * (0.5 + 0.8 * fade))))
+        cv2.circle(frame, spot, glow, _shade(spark["color"], 0.25 + 0.4 * fade),
+                   -1, cv2.LINE_AA)
+        cv2.circle(frame, spot, max(1, int(round(glow * 0.4))),
+                   _shade(spark["color"], 1.1), -1, cv2.LINE_AA)
     for spark in state["particles"]:
         fade = max(0.0, spark["life"] / spark["total"])
         cv2.circle(frame, (int(round(spark["x"])), int(round(spark["y"]))),
-                   max(1, int(round(ball_r * 0.18 * fade)) + 1),
+                   max(1, int(round(ball_r * 0.16 * fade)) + 1),
                    _shade(spark["color"], 0.35 + 0.65 * fade), -1, cv2.LINE_AA)
     ball = state["ball"]
     bx, by = int(round(ball["x"])), int(round(ball["y"]))
-    cv2.circle(frame, (bx, by), int(round(ball_r * 2.4)), _shade(color, 0.22),
+    cv2.circle(frame, (bx, by), int(round(ball_r * 2.6)), _shade(color, 0.20),
                -1, cv2.LINE_AA)
-    cv2.circle(frame, (bx, by), int(round(ball_r * 1.55)), (130, 240, 255),
+    cv2.circle(frame, (bx, by), int(round(ball_r * 1.5)), (150, 245, 255),
                -1, cv2.LINE_AA)
     cv2.circle(frame, (bx, by), int(round(ball_r)), (255, 255, 255), -1, cv2.LINE_AA)
     return frame
 
 
-def _draw_balls_pil(frame, state, width, height):
-    image = Image.fromarray(frame)
-    draw = ImageDraw.Draw(image)
+def _draw_countdown_effects_pil(draw, state, teardrop=True):
     ball_r = state["ball_r"]
-    color = state.get("ball_color", BALL_COLOR)
-    for index, (x, y) in enumerate(state["trail"]):
-        fade = (index + 1.0) / max(1, len(state["trail"]))
-        radius = max(1.0, ball_r * (0.28 + 0.5 * fade))
-        draw.ellipse((x - radius, y - radius, x + radius, y + radius),
-                     fill=_shade(color, 0.10 + 0.5 * fade))
+    color = state.get("ball_color", (185, 245, 255))
+    trail = state["trail"]
+    if teardrop and len(trail) > 1:
+        points = [(float(x), float(y)) for x, y in trail]
+        for index in range(1, len(points)):
+            fade = index / float(len(points))
+            draw.line([points[index - 1], points[index]],
+                      fill=_shade(color, 0.10 + 0.62 * fade),
+                      width=max(1, int(round(ball_r * (0.18 + 0.9 * fade)))))
+        head = points[-1]
+        head_r = max(1.0, ball_r * 2.1)
+        draw.ellipse((head[0] - head_r, head[1] - head_r,
+                      head[0] + head_r, head[1] + head_r),
+                     fill=_shade(color, 0.4))
+    for spark in state.get("flashes", ()):
+        fade = max(0.0, spark["life"] / spark["total"])
+        glow = max(1.0, ball_r * (0.5 + 0.8 * fade))
+        draw.ellipse((spark["x"] - glow, spark["y"] - glow,
+                      spark["x"] + glow, spark["y"] + glow),
+                     fill=_shade(spark["color"], 0.25 + 0.4 * fade))
+        core = max(1.0, glow * 0.4)
+        draw.ellipse((spark["x"] - core, spark["y"] - core,
+                      spark["x"] + core, spark["y"] + core),
+                     fill=_shade(spark["color"], 1.1))
     for spark in state["particles"]:
         fade = max(0.0, spark["life"] / spark["total"])
-        radius = max(1.0, ball_r * 0.18 * fade)
+        radius = max(1.0, ball_r * 0.16 * fade)
         draw.ellipse((spark["x"] - radius, spark["y"] - radius,
                       spark["x"] + radius, spark["y"] + radius),
                      fill=_shade(spark["color"], 0.35 + 0.65 * fade))
     ball = state["ball"]
     bx, by = ball["x"], ball["y"]
-    for factor, fill in ((2.4, _shade(color, 0.22)), (1.55, (130, 240, 255)),
+    for factor, fill in ((2.6, _shade(color, 0.20)), (1.5, (150, 245, 255)),
                          (1.0, (255, 255, 255))):
         radius = ball_r * factor
         draw.ellipse((bx - radius, by - radius, bx + radius, by + radius), fill=fill)
-    return np.array(image)
+
+
+def _draw_countdown_cv2(width, height, cx, cy, state):
+    frame = np.empty((height, width, 3), dtype=np.uint8)
+    frame[:] = BG
+    rgba, origin = _countdown_ring_rgba(width, height, cx, cy, state)
+    frame = _composite_rgba(frame, rgba, origin)
+    _draw_text(frame, str(state["count"]), (cx, cy),
+               int(min(width, height) * 0.30), (255, 255, 255), 1.0)
+    return _draw_countdown_effects_cv2(frame, state)
+
+
+def _draw_countdown_pil(width, height, cx, cy, state):
+    frame = np.empty((height, width, 3), dtype=np.uint8)
+    frame[:] = BG
+    rgba, origin = _countdown_ring_rgba(width, height, cx, cy, state)
+    frame = _composite_rgba(frame, rgba, origin)
+    image = Image.fromarray(frame)
+    draw = ImageDraw.Draw(image)
+    _draw_countdown_effects_pil(draw, state)
+    frame = np.array(image)
+    return _draw_text(frame, str(state["count"]), (cx, cy),
+                      int(min(width, height) * 0.30), (255, 255, 255), 1.0)
 
 
 def _draw_countdown_scene(width, height, cx, cy, state):
@@ -589,13 +798,11 @@ def _glass_color_at(y, cy, r_max):
 
 
 def _make_glass(rng, width, height):
-    """Right half of the arena as a stained-glass sheet of 28–35 shards."""
+    """Right half of the arena as a hidden stained-glass grid of 30–35 shards."""
     cx, cy = width / 2.0, height / 2.0
     r_max = min(width, height) * 0.45
-    rings = int(rng.integers(4, 6))            # 4 or 5 radial bands
-    sectors = int(rng.integers(7, 9))          # 7 or 8 sectors over 180 degrees
-    if rings * sectors > 35:
-        sectors = 7
+    variant = int(rng.integers(0, 3))
+    rings, sectors = ((4, 8), (5, 6), (5, 7))[variant]   # 32 / 30 / 35 shards
     # Shared jittered nodes: neighbouring shards stay gap-free, like cracked glass.
     nodes = [[(cx, cy) for _ in range(sectors + 1)]]
     for ring in range(1, rings + 1):
@@ -634,7 +841,7 @@ def _make_glass(rng, width, height):
                 "hit_r": max(math.hypot(px, py) for px, py in local) + 2.0,
                 "area": abs(area) * 0.5,
                 "fill": _glass_color_at(origin_y, cy, r_max),
-                "alpha": float(rng.uniform(0.25, 0.31)),
+                "alpha": 0.35,
                 "state": "intact",
                 "cracks": [],
                 "last_hit": -10.0,
@@ -723,17 +930,17 @@ def _make_multiplier_world(rng, width, height):
     cx, cy = width / 2.0, height / 2.0
     min_dim = float(min(width, height))
     r_max = min_dim * 0.45
-    arc_count = int(rng.integers(7, 9))
+    arc_count = int(rng.integers(6, 8))          # 6 or 7 warm, slowly rotating arcs
     base_gap = float(rng.uniform(0.0, 360.0))
     arcs = []
     for index in range(arc_count):
         position = index / float(max(1, arc_count - 1))
         arcs.append({
-            "radius": r_max * (0.28 + 0.57 * position),
-            "span": float(rng.uniform(200.0, 220.0)),
+            "radius": r_max * (0.25 + 0.60 * position),
+            "span": float(rng.uniform(200.0, 215.0)),
             "start": (base_gap + index * rng.uniform(-25.0, 25.0)) % 360.0,
             "speed": float(rng.uniform(8.0, 26.0) * (1 if rng.random() < 0.5 else -1)),
-            "color": NEON[index % len(NEON)],
+            "color": MULTIPLIER_ARC_COLORS[index % len(MULTIPLIER_ARC_COLORS)],
         })
     chip_radius = max(4.0, min_dim * 0.042)
     labels = ("x2", "x3", "x4")
@@ -757,7 +964,7 @@ def _make_multiplier_world(rng, width, height):
 
 def _multiplier_ball(rng, width, height, min_dim, inside=False):
     """Spawn a ball inside the closed arena, near the top edge."""
-    radius = max(2.0, min_dim * 0.012) * rng.uniform(0.8, 1.35)
+    radius = max(2.5, min_dim * 0.015) * rng.uniform(0.9, 1.35)
     cx, cy = width / 2.0, height / 2.0
     r_max = min_dim * 0.45
     if inside:
@@ -804,12 +1011,12 @@ def _simulate_multiplier(width, height, frames, fps, rng):
     min_dim = float(min(width, height))
     r_max = min_dim * 0.45
     arcs, multipliers, glass = _make_multiplier_world(rng, width, height)
-    balls = [_multiplier_ball(rng, width, height, min_dim) for _ in range(8)]
+    balls = [_multiplier_ball(rng, width, height, min_dim) for _ in range(10)]
     glass_particles = []
     glass_fade = 1.0
     reset_timer = None
     gravity = min_dim * 1.6
-    split_budget = {"x2": 1, "x3": 2, "x4": 3}
+    split_budget = {"x2": 1, "x3": 2, "x4": 2}
     dt = 1.0 / max(1, fps)
     substeps = 2
     spawn_timer = 0.0
@@ -831,12 +1038,12 @@ def _simulate_multiplier(width, height, frames, fps, rng):
                 fragment["state"] = "gone"
 
         spawn_timer -= dt
-        if spawn_timer <= 0.0 and len(balls) < 60:
+        if spawn_timer <= 0.0 and len(balls) < MAX_MULTIPLIER_BALLS:
             balls.append(_multiplier_ball(rng, width, height, min_dim))
-            spawn_timer = 0.22
+            spawn_timer = 0.18
         for ball in balls:                     # recycle settled balls from the top
             ball["age"] = float(ball.get("age", 0.0)) + dt
-            if ball["age"] > 7.5:
+            if ball["age"] > 6.0:
                 ball.update(_multiplier_ball(rng, width, height, min_dim))
                 ball["last_split"] = seconds - 2.0
 
@@ -863,8 +1070,14 @@ def _simulate_multiplier(width, height, frames, fps, rng):
                         ball["y"] = cy + ny * shell
                         radial = ball["vx"] * nx + ball["vy"] * ny
                         if radial:
-                            ball["vx"] -= 1.55 * radial * nx
-                            ball["vy"] -= 1.55 * radial * ny
+                            ball["vx"] -= (1.0 + MULTIPLIER_BOUNCE) * radial * nx
+                            ball["vy"] -= (1.0 + MULTIPLIER_BOUNCE) * radial * ny
+                            # slight random kick along the arc keeps the bowl alive
+                            spin = math.radians(float(rng.uniform(-5.0, 5.0)))
+                            cos_a, sin_a = math.cos(spin), math.sin(spin)
+                            ball["vx"], ball["vy"] = (
+                                ball["vx"] * cos_a - ball["vy"] * sin_a,
+                                ball["vx"] * sin_a + ball["vy"] * cos_a)
                         break
                 _reflect_inside_arena(ball, cx, cy, r_max)
             # chips split balls only after every ball was moved and clamped
@@ -875,7 +1088,7 @@ def _simulate_multiplier(width, height, frames, fps, rng):
                         continue
                     if seconds - ball["last_split"] < 0.6:
                         continue
-                    budget = max(0, 60 - len(balls) - len(new_balls))
+                    budget = max(0, MAX_MULTIPLIER_BALLS - len(balls) - len(new_balls))
                     extra = min(split_budget.get(chip["label"], 1), budget)
                     speed = max(1.0, math.hypot(ball["vx"], ball["vy"])) * 1.05
                     direction = math.atan2(ball["vy"], ball["vx"])
@@ -949,7 +1162,7 @@ def _simulate_multiplier(width, height, frames, fps, rng):
                "balls": [dict(ball) for ball in balls],
                "glass": _copy_glass(glass), "glass_fade": glass_fade,
                "glass_particles": list(glass_particles),
-               "ball_r": max(2.0, min_dim * 0.012)}
+               "ball_r": max(2.5, min_dim * 0.015)}
 
 
 def _rotated(local, angle_deg, origin_x, origin_y):
@@ -959,12 +1172,16 @@ def _rotated(local, angle_deg, origin_x, origin_y):
              origin_y + px * sin_a + py * cos_a) for px, py in local]
 
 
+def _glass_original(fragment):
+    origin_x, origin_y = fragment["origin"]
+    return [(origin_x + px, origin_y + py) for px, py in fragment["local"]]
+
+
 def _glass_outline(fragment):
     if fragment["state"] == "falling":
         return _rotated(fragment["local"], fragment["angle"],
                         fragment["x"], fragment["y"])
-    origin_x, origin_y = fragment["origin"]
-    return [(origin_x + px, origin_y + py) for px, py in fragment["local"]]
+    return _glass_original(fragment)
 
 
 def _glass_crack_lines(fragment):
@@ -976,47 +1193,72 @@ def _glass_crack_lines(fragment):
             for line in fragment["cracks"]]
 
 
+def _glass_edge_alpha(fragment):
+    """White outlines are visible only on detached shards (never on the intact sheet)."""
+    if fragment["state"] == "falling":
+        return int(round(215.0 * fragment["fade"]))
+    return 0
+
+
 def _draw_glass(frame, glass, fade, width, height):
-    """Composite the shard sheet: coloured fills, white edges and crack webs."""
+    """Smooth gradient sheet above the scene; the shard grid stays hidden until it breaks."""
     cx, cy = width / 2.0, height / 2.0
     r_max = min(width, height) * 0.45
-    x0 = max(0, int(cx - r_max - 16))
-    x1 = min(width, int(cx + r_max + 16))
-    y0 = max(0, int(cy - r_max - 16))
+    x0 = max(0, int(cx) - 2)
+    x1 = min(width, int(cx + r_max) + 16)
+    y0 = max(0, int(cy - r_max) - 16)
     y1 = height                               # falling shards can reach the bottom edge
     if x1 <= x0 or y1 <= y0:
         return frame
-    overlay = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
+    overlay = np.zeros((y1 - y0, x1 - x0, 4), dtype=np.uint8)
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    inside = (np.hypot(xx - cx, yy - cy) <= r_max) & (xx >= cx)
+    for row in range(overlay.shape[0]):
+        overlay[row, :, :3] = _glass_color_at(y0 + row, cy, r_max)
+    overlay[..., 3] = (inside.astype(np.float32) *
+                       (0.35 * max(0.0, min(1.0, fade))) * 255.0).astype(np.uint8)
+    image = Image.fromarray(overlay)
+    draw = ImageDraw.Draw(image)
 
     def offset(points):
         return [(int(round(px)) - x0, int(round(py)) - y0) for px, py in points]
 
-    for fragment in glass:                    # translucent coloured glass
-        if fragment["state"] == "gone":
-            continue
-        opacity = fragment["alpha"]
-        if fragment["state"] == "falling":
-            opacity *= fragment["fade"]
-        else:
-            opacity *= fade
-        alpha_byte = max(0, min(255, int(round(opacity * 255.0))))
-        draw.polygon(offset(_glass_outline(fragment)),
-                     fill=tuple(fragment["fill"]) + (alpha_byte,))
-    for fragment in glass:                    # white shard edges + cracks
-        if fragment["state"] == "gone":
-            continue
-        strength = fragment["fade"] if fragment["state"] == "falling" else fade
-        edge_byte = max(0, min(255, int(round(205.0 * strength))))
-        outline = offset(_glass_outline(fragment))
-        if len(outline) > 1:
-            draw.line(outline + [outline[0]], fill=(228, 236, 255, edge_byte), width=1)
-        if fragment["state"] in ("cracked", "falling"):
-            for line in _glass_crack_lines(fragment):
-                if len(line) > 1:
-                    draw.line(offset(line), fill=(244, 248, 255, edge_byte), width=1)
+    # Punch holes where the shards have already detached; the scene shows through.
+    for fragment in glass:
+        if fragment["state"] in ("falling", "gone"):
+            draw.polygon(offset(_glass_original(fragment)), fill=(0, 0, 0, 0))
 
-    layer = np.array(overlay)
+    for fragment in glass:                    # detached shards keep falling on top
+        if fragment["state"] != "falling":
+            continue
+        alpha_byte = max(0, min(255, int(round(min(0.55, fragment["alpha"] * 1.6) *
+                                               fragment["fade"] * 255.0))))
+        outline = offset(_glass_outline(fragment))
+        draw.polygon(outline, fill=tuple(fragment["fill"]) + (alpha_byte,))
+        draw.line(outline + [outline[0]],
+                  fill=(238, 243, 255, _glass_edge_alpha(fragment)), width=1)
+        for line in _glass_crack_lines(fragment):
+            if len(line) > 1:
+                draw.line(offset(line),
+                          fill=(248, 251, 255, _glass_edge_alpha(fragment)), width=1)
+
+    # Cracks are the only white geometry on a still-attached shard.
+    for fragment in glass:
+        if fragment["state"] != "cracked":
+            continue
+        alpha_byte = max(0, min(255, int(round(225.0 * fade))))
+        for line in _glass_crack_lines(fragment):
+            if len(line) > 1:
+                draw.line(offset(line), fill=(248, 251, 255, alpha_byte), width=1)
+
+    # A thin bright seam marks the straight edge of the glass at the arena centre.
+    if fade > 0.05:
+        seam = int(round(150.0 * fade))
+        draw.line([(int(round(cx)) - x0, int(round(cy - r_max)) - y0),
+                   (int(round(cx)) - x0, int(round(cy + r_max)) - y0)],
+                  fill=(235, 244, 255, seam), width=1)
+
+    layer = np.array(image)
     alpha = layer[..., 3:4].astype(np.float32) / 255.0
     base = frame[y0:y1, x0:x1].astype(np.float32)
     frame[y0:y1, x0:x1] = np.clip(
@@ -1025,12 +1267,13 @@ def _draw_glass(frame, glass, fade, width, height):
     return frame
 
 
-def _arena_segments(segments=96):
+def _arena_segments(segments=128):
+    """Right side violet/pink, fading to cyan on the left (TikTok arena rim)."""
     step = 360.0 / segments
     for index in range(segments):
         position = index / float(max(1, segments - 1))
         yield index * step, index * step + step + 0.8, \
-            _gradient(((170, 120, 255), (255, 64, 220)), position)
+            _gradient(((255, 64, 220), (150, 120, 255), (0, 229, 255)), position)
 
 
 def _draw_arena_cv2(frame, cx, cy, radius, thickness):
@@ -1087,43 +1330,83 @@ def _draw_glossy_ball_pil(draw, ball):
 def _draw_multiplier_cv2(width, height, cx, cy, state):
     frame = np.empty((height, width, 3), dtype=np.uint8)
     frame[:] = BG
-    frame = _draw_glass(frame, state.get("glass", []),
-                        state.get("glass_fade", 1.0), width, height)
-    for spark in state.get("glass_particles", ()):
-        fade = max(0.0, spark["life"] / spark["total"])
-        cv2.circle(frame, (int(round(spark["x"])), int(round(spark["y"]))),
-                   max(1, int(round(2.0 + 2.5 * fade))),
-                   _shade(spark["color"], 0.45 + 0.55 * fade), -1, cv2.LINE_AA)
-    thickness = max(1, int(min(width, height) * 0.011))
     arena = _max_radius(width, height)
+    thickness = max(1, int(min(width, height) * 0.008))
     center = (int(round(cx)), int(round(cy)))
     _draw_arena_cv2(frame, cx, cy, arena, thickness)
     for arc in state["arcs"]:
         radius = max(2, int(round(arc["radius"])))
         cv2.ellipse(frame, center, (radius, radius), 0, arc["start"],
-                    arc["start"] + arc["span"], _shade(arc["color"], 0.26),
+                    arc["start"] + arc["span"], _shade(arc["color"], 0.28),
                     thickness * 3, cv2.LINE_AA)
         cv2.ellipse(frame, center, (radius, radius), 0, arc["start"],
-                    arc["start"] + arc["span"], _shade(arc["color"], 0.95),
+                    arc["start"] + arc["span"], _shade(arc["color"], 1.0),
                     thickness, cv2.LINE_AA)
+        for edge in (arc["start"], arc["start"] + arc["span"]):
+            angle = math.radians(edge)
+            spot = (int(round(cx + math.cos(angle) * radius)),
+                    int(round(cy + math.sin(angle) * radius)))
+            cv2.circle(frame, spot, max(1, int(round(thickness * 1.5))),
+                       _shade(arc["color"], 1.15), -1, cv2.LINE_AA)
+    for ball in state["balls"]:
+        _draw_glossy_ball_cv2(frame, ball)
+    # glass is the nearest layer over the arcs and balls
+    frame = _draw_glass(frame, state.get("glass", []),
+                        state.get("glass_fade", 1.0), width, height)
     for chip in state["multipliers"]:
         spot = (int(round(chip["x"])), int(round(chip["y"])))
         radius = max(2, int(round(chip["radius"])))
         cv2.circle(frame, spot, radius, _shade(chip["color"], 0.22), -1, cv2.LINE_AA)
-        cv2.circle(frame, spot, radius, _shade(chip["color"], 0.95), 2, cv2.LINE_AA)
-    for ball in state["balls"]:
-        _draw_glossy_ball_cv2(frame, ball)
+        cv2.circle(frame, spot, radius, _shade(chip["color"], 1.0), 2, cv2.LINE_AA)
     for chip in state["multipliers"]:
         _draw_text(frame, chip["label"], (chip["x"], chip["y"]),
                    int(chip["radius"] * 1.25), (255, 255, 255), 0.95)
+    for spark in state.get("glass_particles", ()):
+        fade = max(0.0, spark["life"] / spark["total"])
+        cv2.circle(frame, (int(round(spark["x"])), int(round(spark["y"]))),
+                   max(1, int(round(2.0 + 2.5 * fade))),
+                   _shade(spark["color"], 0.45 + 0.55 * fade), -1, cv2.LINE_AA)
     return frame
 
 
 def _draw_multiplier_pil(width, height, cx, cy, state):
     frame = np.empty((height, width, 3), dtype=np.uint8)
     frame[:] = BG
+    image = Image.fromarray(frame)
+    draw = ImageDraw.Draw(image)
+    thickness = max(1, int(min(width, height) * 0.008))
+    arena = _max_radius(width, height)
+    _draw_arena_pil(draw, cx, cy, arena, thickness)
+    for arc in state["arcs"]:
+        radius = max(2, int(round(arc["radius"])))
+        box = (cx - radius, cy - radius, cx + radius, cy + radius)
+        draw.arc(box, arc["start"], arc["start"] + arc["span"],
+                 fill=_shade(arc["color"], 0.28), width=thickness * 3)
+        draw.arc(box, arc["start"], arc["start"] + arc["span"],
+                 fill=_shade(arc["color"], 1.0), width=thickness)
+        cap = max(1.0, thickness * 1.5)
+        for edge in (arc["start"], arc["start"] + arc["span"]):
+            angle = math.radians(edge)
+            ex, ey = cx + math.cos(angle) * radius, cy + math.sin(angle) * radius
+            draw.ellipse((ex - cap, ey - cap, ex + cap, ey + cap),
+                         fill=_shade(arc["color"], 1.15))
+    for ball in state["balls"]:
+        _draw_glossy_ball_pil(draw, ball)
+    frame = np.array(image)
     frame = _draw_glass(frame, state.get("glass", []),
                         state.get("glass_fade", 1.0), width, height)
+    image = Image.fromarray(frame)
+    draw = ImageDraw.Draw(image)
+    for chip in state["multipliers"]:
+        radius = max(2.0, chip["radius"])
+        draw.ellipse((chip["x"] - radius, chip["y"] - radius,
+                      chip["x"] + radius, chip["y"] + radius),
+                     fill=_shade(chip["color"], 0.22),
+                     outline=_shade(chip["color"], 1.0), width=2)
+    frame = np.array(image)
+    for chip in state["multipliers"]:
+        frame = _draw_text(frame, chip["label"], (chip["x"], chip["y"]),
+                           int(chip["radius"] * 1.25), (255, 255, 255), 0.95)
     image = Image.fromarray(frame)
     draw = ImageDraw.Draw(image)
     for spark in state.get("glass_particles", ()):
@@ -1132,29 +1415,7 @@ def _draw_multiplier_pil(width, height, cx, cy, state):
         draw.ellipse((spark["x"] - radius, spark["y"] - radius,
                       spark["x"] + radius, spark["y"] + radius),
                      fill=_shade(spark["color"], 0.45 + 0.55 * fade))
-    thickness = max(1, int(min(width, height) * 0.011))
-    arena = _max_radius(width, height)
-    _draw_arena_pil(draw, cx, cy, arena, thickness)
-    for arc in state["arcs"]:
-        radius = max(2, int(round(arc["radius"])))
-        box = (cx - radius, cy - radius, cx + radius, cy + radius)
-        draw.arc(box, arc["start"], arc["start"] + arc["span"],
-                 fill=_shade(arc["color"], 0.26), width=thickness * 3)
-        draw.arc(box, arc["start"], arc["start"] + arc["span"],
-                 fill=_shade(arc["color"], 0.95), width=thickness)
-    for chip in state["multipliers"]:
-        radius = max(2.0, chip["radius"])
-        draw.ellipse((chip["x"] - radius, chip["y"] - radius,
-                      chip["x"] + radius, chip["y"] + radius),
-                     fill=_shade(chip["color"], 0.22),
-                     outline=_shade(chip["color"], 0.95), width=2)
-    for ball in state["balls"]:
-        _draw_glossy_ball_pil(draw, ball)
-    frame = np.array(image)
-    for chip in state["multipliers"]:
-        frame = _draw_text(frame, chip["label"], (chip["x"], chip["y"]),
-                           int(chip["radius"] * 1.25), (255, 255, 255), 0.95)
-    return frame
+    return np.array(image)
 
 
 def _draw_multiplier_scene(width, height, cx, cy, state):
@@ -1164,21 +1425,34 @@ def _draw_multiplier_scene(width, height, cx, cy, state):
 
 # --- simulation (rings / tunnel) -------------------------------------------
 
+def _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim):
+    """Aim a fast ball at the innermost gap so the spiral can be eaten from inside."""
+    if not rings:
+        _reset_ball(ball, rng, cx, cy, min_dim)
+        return
+    angle = math.radians(rings[0]["gap_center"] +
+                         float(rng.uniform(-7.0, 7.0)))
+    speed = min_dim * float(rng.uniform(0.78, 0.95))
+    ball["x"], ball["y"] = cx, cy
+    ball["vx"] = math.cos(angle) * speed
+    ball["vy"] = math.sin(angle) * speed
+
+
 def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
     """Yield state dicts for the classic rings and the tunnel styles."""
     cx, cy = width / 2.0, height / 2.0
     min_dim = float(min(width, height))
     ball_r = max(3.0, min_dim * 0.018)
-    gravity = min_dim * 0.9
+    gravity = min_dim * (0.28 if kind == "tunnel" else 0.9)
     rings = make_rings(rng, min_dim)
     ball = {"x": cx, "y": cy, "vx": 0.0, "vy": 0.0}
     _reset_ball(ball, rng, cx, cy, min_dim)
     if kind == "tunnel":         # the tunnel starts from its very centre
-        ball["x"], ball["y"] = cx, cy
+        _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim)
     trail = []
     particles = []
     dt = 1.0 / max(1, fps)
-    substeps = 2
+    substeps = 3 if kind == "tunnel" else 2
 
     for frame_index in range(frames):
         seconds = frame_index * dt
@@ -1201,9 +1475,12 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
                 rings.pop(0)
                 if not rings:
                     rings = make_rings(rng, min_dim)
-                    _reset_ball(ball, rng, cx, cy, min_dim)
                     # a new batch starts from the centre, not from the escape point
-                    ball["x"], ball["y"] = cx, cy
+                    if kind == "tunnel":
+                        _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim)
+                    else:
+                        _reset_ball(ball, rng, cx, cy, min_dim)
+                        ball["x"], ball["y"] = cx, cy
             else:
                 nx, ny = dx / distance, dy / distance
                 ball["x"] = cx + nx * limit
@@ -1225,13 +1502,54 @@ def _simulate(width, height, frames, fps, rng):
     return _simulate_loop(width, height, frames, fps, rng, _make_rings, "rings")
 
 
+_GPU_RENDERERS = {}
+_GPU_DISABLED = False
+
+
+def _gpu_renderer(width, height):
+    """One standalone GL context per (thread, size); None -> CPU fallback."""
+    global _GPU_DISABLED
+    if _GPU_DISABLED:
+        return None
+    try:
+        from moments import retention_gpu
+        if not retention_gpu.available():
+            return None
+    except Exception:
+        _GPU_DISABLED = True
+        return None
+    key = (threading.get_ident(), int(width), int(height))
+    renderer = _GPU_RENDERERS.get(key)
+    if renderer is not None:
+        return renderer
+    try:
+        renderer = retention_gpu.RetentionGL(width, height)
+    except Exception:
+        _GPU_DISABLED = True
+        return None
+    if len(_GPU_RENDERERS) >= 4:
+        _GPU_RENDERERS.clear()
+    _GPU_RENDERERS[key] = renderer
+    return renderer
+
+
 def _render_frame(state, width, height):
+    global _GPU_DISABLED
+    renderer = _gpu_renderer(width, height)
+    if renderer is not None:
+        try:
+            return renderer.render(state)
+        except Exception:
+            _GPU_DISABLED = True
     cx, cy = width / 2.0, height / 2.0
     if state["kind"] in ("rings", "tunnel"):
-        return _draw_rings_scene(width, height, cx, cy, state["rings"], state["ball"],
-                                 state["trail"], state["particles"], state["ball_r"],
-                                 0.45 if state["kind"] == "tunnel" else 1.0,
-                                 teardrop=state["kind"] == "tunnel")
+        tunnel = state["kind"] == "tunnel"
+        return _draw_rings_scene(
+            width, height, cx, cy, state["rings"], state["ball"],
+            state["trail"], state["particles"], state["ball_r"],
+            0.45 if tunnel else 1.0,
+            ball_color=(70, 170, 255) if tunnel else BALL_COLOR,
+            teardrop=tunnel)
     if state["kind"] == "countdown":
         return _draw_countdown_scene(width, height, cx, cy, state)
     return _draw_multiplier_scene(width, height, cx, cy, state)
@@ -1254,19 +1572,22 @@ def _still_state(style, width, height, phase, seed):
                 "particles": [], "ball_r": ball_r}
     if style == "countdown":
         ring = _make_countdown_ring(rng, min_dim)
-        _advance_rings([ring], float(phase))
-        count = int(rng.integers(350, 501))
-        ball_r = max(3.0, min_dim * 0.02)
+        count = COUNTDOWN_START
+        ball_r = max(3.0, min_dim * 0.024)
         angle = rng.uniform(0.0, 2.0 * math.pi)
-        distance = ring["radius"] * rng.uniform(0.35, 0.7)
+        distance = ring["inner"] * rng.uniform(0.25, 0.65)
         ball = {"x": cx + math.cos(angle) * distance,
                 "y": cy + math.sin(angle) * distance, "vx": 0.0, "vy": 0.0}
         trail = [(cx + math.cos(angle - 0.05 * step) * distance * (1.0 - 0.02 * step),
                   cy + math.sin(angle - 0.05 * step) * distance * (1.0 - 0.02 * step))
                  for step in range(1, 12)]
+        mask = _countdown_mask(width, height, ring)
         return {"kind": "countdown", "ring": ring, "ball": ball, "trail": trail,
                 "particles": [], "flashes": [], "ball_r": ball_r, "count": count,
-                "ball_color": NEON[int(rng.integers(0, len(NEON)))]}
+                "mask": mask, "mask_revision": 1, "round_id": 1,
+                "cache_token": float(rng.random()),
+                "erased": [], "erased_new": [],
+                "ball_color": (185, 245, 255)}
     if style == "multiplier":
         arcs, multipliers, glass = _make_multiplier_world(rng, width, height)
         for arc in arcs:
@@ -1307,8 +1628,8 @@ def render_rings_still(width, height, phase=0.0, seed=1, style="rings"):
 
 
 def render_rings_retention(output_path: str, width: int, height: int, duration: float,
-                           fps: int = 30, seed: int = None, ffmpeg_bin: str = None,
-                           style: str = "rings") -> str:
+                           fps: int = RETENTION_FPS, seed: int = None,
+                           ffmpeg_bin: str = None, style: str = "rings") -> str:
     """Render the retention animation into a silent H.264 MP4 and return its path."""
     width, height = _even(width), _even(height)
     key = retention_style_key(style)

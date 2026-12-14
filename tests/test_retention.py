@@ -260,16 +260,31 @@ class RetentionStyleTests(unittest.TestCase):
         from moments import retention as retention_module
         _arcs, _chips, glass = retention_module._make_multiplier_world(
             np.random.default_rng(3), 360, 640)
-        self.assertGreaterEqual(len(glass), 25)
+        self.assertGreaterEqual(len(glass), 30)
         self.assertLessEqual(len(glass), 35)
         for fragment in glass:
             self.assertEqual(fragment["state"], "intact")
             self.assertEqual(fragment["cracks"], [])
-            self.assertGreaterEqual(fragment["alpha"], 0.24)
-            self.assertLessEqual(fragment["alpha"], 0.32)
+            self.assertGreaterEqual(fragment["alpha"], 0.34)
+            self.assertLessEqual(fragment["alpha"], 0.36)
             self.assertGreater(fragment["area"], 0.0)
             for x, _y in fragment["points"]:
                 self.assertGreaterEqual(x, 180.0 - 1e-6)   # only the right half
+
+    def test_intact_glass_has_no_grid_or_edge_lines(self):
+        """The hidden shard grid must not show until a ball cracks the sheet."""
+        from moments import retention as retention_module
+        _arcs, _chips, glass = retention_module._make_multiplier_world(
+            np.random.default_rng(3), 360, 640)
+        for fragment in glass:
+            self.assertEqual(retention_module._glass_edge_alpha(fragment), 0)
+        frame = np.zeros((640, 360, 3), dtype=np.uint8)
+        frame = retention_module._draw_glass(frame, glass, 1.0, 360, 640)
+        right = frame[:, 183:]          # skip the bright centre seam at x == 180
+        inside = right[np.any(right > 0, axis=2)]
+        self.assertGreater(inside.size, 0)
+        self.assertLess(int(inside.max()), 150,
+                        "на целом стекле видны белые линии сетки")
 
     def test_multiplier_glass_cracks_then_falls(self):
         from moments import retention as retention_module
@@ -299,7 +314,7 @@ class RetentionStyleTests(unittest.TestCase):
         self.assertGreaterEqual(first_reset, first_broken + 50)   # ~2 seconds pause
         self.assertLessEqual(first_reset, first_broken + 70)
         reset_state = states[first_reset]
-        self.assertGreaterEqual(len(reset_state["glass"]), 25)
+        self.assertGreaterEqual(len(reset_state["glass"]), 30)
         self.assertLessEqual(len(reset_state["glass"]), 35)
         self.assertTrue(any(all(fragment["state"] == "intact"
                                 for fragment in state["glass"])
@@ -313,7 +328,9 @@ class RetentionStyleTests(unittest.TestCase):
             width, height, 240, 30, np.random.default_rng(11))
         checked = 0
         for state in states:
-            self.assertLessEqual(len(state["balls"]), 60)
+            self.assertLessEqual(len(state["balls"]),
+                                 retention_module.MAX_MULTIPLIER_BALLS)
+            self.assertLessEqual(len(state["balls"]), 30)
             for ball in state["balls"]:
                 checked += 1
                 distance = math.hypot(ball["x"] - width / 2.0,
@@ -322,6 +339,76 @@ class RetentionStyleTests(unittest.TestCase):
                 self.assertLessEqual(distance, arena + 1e-6,
                                      "шарик вылетел за пределы R_max")
         self.assertGreater(checked, 0)
+
+    def test_default_fps_is_sixty(self):
+        import inspect
+        from moments import retention as retention_module
+        self.assertEqual(retention_module.RETENTION_FPS, 60)
+        signature = inspect.signature(retention_module.render_rings_retention)
+        self.assertEqual(signature.parameters["fps"].default, 60)
+
+    def test_countdown_erodes_its_donut_mask(self):
+        from moments import retention as retention_module
+        states = list(retention_module._simulate_countdown(
+            360, 640, 180, 60, np.random.default_rng(5)))
+        first, last = states[0], states[-1]
+        self.assertEqual(first["count"], retention_module.COUNTDOWN_START)
+        self.assertEqual(first["ring"]["outer"],
+                         retention_module._max_radius(360, 640))
+        self.assertAlmostEqual(first["ring"]["inner"],
+                               first["ring"]["outer"] * 0.48, delta=1e-6)
+        self.assertGreater(last["mask_true"], 0)
+        self.assertLess(last["mask_true"], first["mask_true"],
+                        "стенка не стирается при ударах")
+        self.assertLess(last["ring_coverage"], first["ring_coverage"])
+        self.assertLess(last["count"], retention_module.COUNTDOWN_START)
+        initial = np.count_nonzero(retention_module._countdown_mask(
+            360, 640, first["ring"]))
+        self.assertGreater(initial, 40000)
+        self.assertLess(np.count_nonzero(last["mask"]), initial)
+        self.assertTrue(any(state["erased_new"] for state in states))
+
+    def test_countdown_ball_stays_inside_r_max(self):
+        from moments import retention as retention_module
+        width, height = 180, 320
+        arena = retention_module._max_radius(width, height)
+        states = list(retention_module._simulate_countdown(
+            width, height, 180, 60, np.random.default_rng(6)))
+        for state in states:
+            ball = state["ball"]
+            distance = math.hypot(ball["x"] - width / 2.0,
+                                  ball["y"] - height / 2.0)
+            self.assertLessEqual(distance, arena + 1e-6)
+
+    def test_tunnel_has_dense_spiral_rings_and_gets_eaten(self):
+        from moments import retention as retention_module
+        rng = np.random.default_rng(7)
+        rings = retention_module._make_tunnel(rng, 640.0)
+        self.assertGreaterEqual(len(rings), 28)
+        self.assertLessEqual(len(rings), 30)
+        for ring in rings:
+            self.assertAlmostEqual(ring["gap_width"], 60.0)
+        radii = [ring["radius"] for ring in rings]
+        self.assertEqual(radii, sorted(radii))
+        self.assertAlmostEqual(radii[0], 640.0 * 0.45 * 0.22, delta=1.0)
+        self.assertAlmostEqual(radii[-1], 640.0 * 0.45, delta=1.0)
+        offsets = [(rings[index + 1]["gap_base"] - rings[index]["gap_base"]) % 360.0
+                   for index in range(len(rings) - 1)]
+        self.assertGreater(min(offsets), 1.0)       # a fixed spiral, not random gaps
+        inner, outer = rings[0]["color"], rings[-1]["color"]
+        self.assertGreater(min(inner), 200)         # inner rings are white/cyan
+        self.assertGreater(outer[0], outer[1])      # outer rings burn red/coral
+
+        states = list(retention_module._simulate_loop(
+            360, 640, 240, 60, np.random.default_rng(5),
+            retention_module._make_tunnel, "tunnel"))
+        self.assertLess(len(states[-1]["rings"]), len(states[0]["rings"]))
+        self.assertLessEqual(len(states[-1]["rings"]), 26)
+        for state in states:
+            ball = state["ball"]
+            distance = math.hypot(ball["x"] - 180, ball["y"] - 320)
+            self.assertLessEqual(distance,
+                                 retention_module._max_radius(360, 640) + 1e-6)
 
     def test_counter_and_multiplier_labels_ignore_system_fonts(self):
         from moments import retention as retention_module

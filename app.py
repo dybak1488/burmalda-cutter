@@ -4494,7 +4494,7 @@ def render_clip_ffmpeg(
             fd, ret_mp4 = tempfile.mkstemp(prefix="bc_retention_", suffix=".mp4")
             os.close(fd)
             render_rings_retention(ret_mp4, target_w, ret_h, end_t - start_t,
-                                   ffmpeg_bin=FFMPEG_BIN,
+                                   fps=60, ffmpeg_bin=FFMPEG_BIN,
                                    style=retention_style_key(retention_style))
             pad_top = (f"pad={target_w}:{main_h + SEPARATOR_HEIGHT}:0:0:"
                        f"color={SEPARATOR_COLOR},subtitles='{escaped_ass}'[top]")
