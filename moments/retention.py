@@ -142,27 +142,37 @@ def _make_rings(rng, min_dim):
 
 
 def _make_tunnel(rng, min_dim):
-    """28–30 dense thin rings from 0.22 R_max to R_max, with a spiralling gap."""
-    count = int(rng.integers(28, 31))
+    """26–28 dense thin rings from 0.24 R_max to R_max with 28° slits."""
+    count = int(rng.integers(26, 29))
     r_max = min_dim * 0.45
-    inner = r_max * 0.22
+    inner = r_max * 0.24
     outer = r_max
     step = (outer - inner) / max(1, count - 1)
-    spiral = float(rng.uniform(9.0, 14.0))       # fixed degrees per ring -> spiral corridor
+    spiral = 12.0                              # fixed 12° phase shift per ring
     gap_base = float(rng.uniform(0.0, 360.0))
+    spin_dir = 1.0 if rng.random() < 0.5 else -1.0
     rings = []
     for index in range(count):
         position = index / float(max(1, count - 1))
+        # inner rings spin faster than the outer ones, creating a living wave
+        speed = (32.0 + (18.0 - 32.0) * position) * spin_dir
         rings.append({
             "radius": inner + step * index,
             "gap_base": (gap_base + spiral * index) % 360.0,
-            "gap_width": 60.0,
-            "speed": 0.0,                        # the spiral itself is fixed, like the reference
+            "gap_width": 28.0,
+            "speed": speed,
             "color": _gradient(TUNNEL_STOPS, position),
             "gap_center": 0.0,
         })
     _advance_rings(rings, 0.0)
     return rings
+
+
+def _reverse_ring_spin(rings, seconds):
+    """Flip every ring's direction without a visual jump in the slit positions."""
+    for ring in rings:
+        ring["speed"] = -ring["speed"]
+        ring["gap_base"] = (ring["gap_center"] - ring["speed"] * seconds) % 360.0
 
 
 def _advance_rings(rings, seconds):
@@ -927,60 +937,81 @@ def _copy_glass(glass):
 
 
 def _make_multiplier_world(rng, width, height):
+    """Six lower bowl arcs, a bottom x3 pickup and a right-hand chip ladder."""
     cx, cy = width / 2.0, height / 2.0
     min_dim = float(min(width, height))
     r_max = min_dim * 0.45
-    arc_count = int(rng.integers(6, 8))          # 6 or 7 warm, slowly rotating arcs
-    base_gap = float(rng.uniform(0.0, 360.0))
+    # 6 concentric half-rings, open at the top (195° bowl), 0.11 R_max corridors
     arcs = []
-    for index in range(arc_count):
-        position = index / float(max(1, arc_count - 1))
+    for index in range(6):
+        position = index / 5.0
         arcs.append({
-            "radius": r_max * (0.25 + 0.60 * position),
-            "span": float(rng.uniform(200.0, 215.0)),
-            "start": (base_gap + index * rng.uniform(-25.0, 25.0)) % 360.0,
-            "speed": float(rng.uniform(8.0, 26.0) * (1 if rng.random() < 0.5 else -1)),
+            "radius": r_max * (0.24 + 0.58 * position),
+            "span": 195.0,
+            "start": 352.5,
+            "speed": 0.0,
             "color": MULTIPLIER_ARC_COLORS[index % len(MULTIPLIER_ARC_COLORS)],
         })
-    chip_radius = max(4.0, min_dim * 0.042)
-    labels = ("x2", "x3", "x4")
-    chip_count = int(rng.integers(3, 5))
-    base_angle = float(rng.uniform(0.0, 360.0))
-    multipliers = []
-    for index in range(chip_count):
-        # evenly spaced static chips in the central bowl: labels can never collide
-        chip = {
-            "angle": (base_angle + index * 360.0 / chip_count) % 360.0,
-            "orbit": r_max * (0.42 + 0.07 * (index % 2)),
-            "speed": 0.0,
-            "label": labels[index % len(labels)],
-            "radius": chip_radius,
-            "color": NEON[(index + 1) % len(NEON)],
+    chip_radius = max(4.0, min_dim * 0.040)
+
+    def chip_at(x, y, label, color, hidden, push, hit_pad=0.0):
+        offset_x, offset_y = x - cx, y - cy
+        return {
+            "x": float(x), "y": float(y),
+            "angle": math.degrees(math.atan2(offset_y, offset_x)) % 360.0,
+            "orbit": math.hypot(offset_x, offset_y), "speed": 0.0,
+            "label": label, "radius": chip_radius, "color": color,
+            "hidden": hidden, "revealed": not hidden, "push": push,
+            "hit_pad": hit_pad, "charges": 6,
         }
-        multipliers.append(_place_multiplier(chip, cx, cy))
+
+    multipliers = [
+        # the first pickup: bottom-right, reached by the outer channel roll
+        chip_at(cx + r_max * 0.08, cy + r_max * 0.65, "x3",
+                (255, 214, 102), False, 225.0, hit_pad=r_max * 0.20),
+        # the ladder behind the stained glass in the right half
+        chip_at(cx + r_max * 0.30, cy + r_max * 0.34, "x3",
+                (255, 168, 96), True, 225.0, hit_pad=r_max * 0.08),
+        chip_at(cx + r_max * 0.44, cy + r_max * 0.10, "x4",
+                (255, 132, 202), True, 225.0, hit_pad=r_max * 0.08),
+        chip_at(cx + r_max * 0.55, cy - r_max * 0.16, "x5",
+                (198, 240, 118), True, 225.0, hit_pad=r_max * 0.08),
+        chip_at(cx + r_max * 0.65, cy - r_max * 0.36, "x6",
+                (150, 236, 255), True, 225.0, hit_pad=r_max * 0.08),
+    ]
     glass = _make_glass(rng, width, height)
     return arcs, multipliers, glass
 
 
+def _chip_is_covered(chip, glass):
+    """True while an attached shard still hides a bonus multiplier."""
+    for fragment in glass:
+        if fragment["state"] not in ("intact", "cracked"):
+            continue
+        if _point_in_polygon(chip["x"], chip["y"], fragment["points"]):
+            return True
+    return False
+
+
 def _multiplier_ball(rng, width, height, min_dim, inside=False):
-    """Spawn a ball inside the closed arena, near the top edge."""
-    radius = max(2.5, min_dim * 0.015) * rng.uniform(0.9, 1.35)
+    """The single hero ball enters at the left edge of the outer channel."""
+    radius = max(2.5, min_dim * 0.015) * rng.uniform(0.9, 1.15)
     cx, cy = width / 2.0, height / 2.0
     r_max = min_dim * 0.45
-    if inside:
-        offset = r_max * rng.uniform(-0.25, 0.75)
-    else:
-        offset = r_max * rng.uniform(0.55, 0.92)
-    y = cy - offset
-    half = max(0.0, math.sqrt(max(0.0, r_max * r_max - offset * offset)) - radius)
+    x = cx - r_max * 0.82
+    y = cy - r_max * 0.15
+    # down-right, hugged by the arena rim and the outermost bowl arc
+    angle = math.radians(float(rng.uniform(62.0, 76.0)))
+    speed = r_max * float(rng.uniform(0.95, 1.10))
     return {
-        "x": cx + float(rng.uniform(-half, half)),
+        "x": float(x),
         "y": float(y),
-        "vx": float(rng.uniform(-0.12, 0.12) * min_dim),
-        "vy": float(rng.uniform(0.10, 0.30) * min_dim),
+        "vx": math.cos(angle) * speed,
+        "vy": math.sin(angle) * speed,
         "r": float(radius),
         "color": NEON[int(rng.integers(0, len(NEON)))],
         "last_split": -10.0,
+        "phase": 0.0,
         "age": 0.0,
     }
 
@@ -1011,20 +1042,24 @@ def _simulate_multiplier(width, height, frames, fps, rng):
     min_dim = float(min(width, height))
     r_max = min_dim * 0.45
     arcs, multipliers, glass = _make_multiplier_world(rng, width, height)
-    balls = [_multiplier_ball(rng, width, height, min_dim) for _ in range(10)]
+    balls = [_multiplier_ball(rng, width, height, min_dim)]
     glass_particles = []
     glass_fade = 1.0
     reset_timer = None
-    gravity = min_dim * 1.6
-    split_budget = {"x2": 1, "x3": 2, "x4": 2}
+    collapse_timer = None
+    gravity = min_dim * 0.75
+    split_budget = {"x2": 1, "x3": 3, "x4": 3, "x5": 3, "x6": 3}
     dt = 1.0 / max(1, fps)
     substeps = 2
-    spawn_timer = 0.0
 
     for frame_index in range(frames):
         seconds = frame_index * dt
         for arc in arcs:
             arc["start"] = (arc["start"] + arc["speed"] * dt) % 360.0
+
+        for chip in multipliers:               # bonus chips appear only through holes
+            if chip.get("hidden"):
+                chip["revealed"] = not _chip_is_covered(chip, glass)
 
         for fragment in glass:                 # detached shards fall and fade out
             if fragment["state"] != "falling":
@@ -1037,13 +1072,11 @@ def _simulate_multiplier(width, height, frames, fps, rng):
             if fragment["y"] - fragment["hit_r"] > height:
                 fragment["state"] = "gone"
 
-        spawn_timer -= dt
-        if spawn_timer <= 0.0 and len(balls) < MAX_MULTIPLIER_BALLS:
+        if not balls:                          # the hero ball can always re-enter
             balls.append(_multiplier_ball(rng, width, height, min_dim))
-            spawn_timer = 0.18
-        for ball in balls:                     # recycle settled balls from the top
+        for ball in balls:                     # recycle settled balls from the left edge
             ball["age"] = float(ball.get("age", 0.0)) + dt
-            if ball["age"] > 6.0:
+            if ball["age"] > 8.0:
                 ball.update(_multiplier_ball(rng, width, height, min_dim))
                 ball["last_split"] = seconds - 2.0
 
@@ -1052,11 +1085,13 @@ def _simulate_multiplier(width, height, frames, fps, rng):
         for _ in range(substeps):
             for ball in list(balls):
                 ball["vy"] += gravity * step
+                ball["phase"] = max(0.0, ball.get("phase", 0.0) - step)
                 ball["x"] += ball["vx"] * step
                 ball["y"] += ball["vy"] * step
                 dx, dy = ball["x"] - cx, ball["y"] - cy
                 distance = math.hypot(dx, dy)
-                if distance > 0.0:
+                # multiplier-born balls briefly fly over the bowl before falling in
+                if distance > 0.0 and ball["phase"] <= 0.0:
                     angle = math.degrees(math.atan2(dy, dx)) % 360.0
                     for arc in arcs:
                         if not _angle_in_arc(angle, arc["start"], arc["span"]):
@@ -1083,32 +1118,54 @@ def _simulate_multiplier(width, height, frames, fps, rng):
             # chips split balls only after every ball was moved and clamped
             for ball in list(balls):
                 for chip in multipliers:
-                    reach = chip["radius"] + ball["r"]
+                    if chip.get("hidden") and not chip.get("revealed"):
+                        continue
+                    if chip.get("charges", 0) <= 0:
+                        continue
+                    reach = chip["radius"] + ball["r"] + chip.get("hit_pad", 0.0)
                     if math.hypot(ball["x"] - chip["x"], ball["y"] - chip["y"]) > reach:
                         continue
                     if seconds - ball["last_split"] < 0.6:
                         continue
                     budget = max(0, MAX_MULTIPLIER_BALLS - len(balls) - len(new_balls))
                     extra = min(split_budget.get(chip["label"], 1), budget)
-                    speed = max(1.0, math.hypot(ball["vx"], ball["vy"])) * 1.05
+                    speed = max(min_dim * 0.52,
+                                math.hypot(ball["vx"], ball["vy"]) * 1.15)
                     direction = math.atan2(ball["vy"], ball["vx"])
+                    push = chip.get("push")
+                    if push is not None:           # chips fling the wave up over the bowl
+                        direction = math.radians(push)
                     base = max(2.0, ball["r"] * 0.85)
                     for index in range(extra):
-                        spread = math.radians(28.0 * (index + 1) * (1 if index % 2 == 0 else -1))
+                        if push is not None and index % 2 == 1:
+                            # half the burst is fired up-right straight at the glass
+                            child_dir = math.radians(float(rng.uniform(-70.0, -35.0)))
+                        else:
+                            spread = math.radians(
+                                34.0 * (index + 1) * (1 if index % 2 == 0 else -1))
+                            child_dir = direction + spread
                         child = {
                             "x": ball["x"], "y": ball["y"],
-                            "vx": math.cos(direction + spread) * speed,
-                            "vy": math.sin(direction + spread) * speed,
+                            "vx": math.cos(child_dir) * speed,
+                            "vy": math.sin(child_dir) * speed,
                             "r": base,
                             "color": NEON[int(rng.integers(0, len(NEON)))],
                             "last_split": seconds,
+                            "phase": 0.80,
                             "age": 0.0,
                         }
                         _reflect_inside_arena(child, cx, cy, r_max)
                         new_balls.append(child)
                     ball["last_split"] = seconds
-                    ball["vx"] -= ball["vx"] * 0.5
-                    ball["vy"] = -abs(ball["vy"]) * 0.35 - min_dim * 0.05
+                    chip["charges"] = chip.get("charges", 1) - 1
+                    if push is not None:
+                        launch = max(speed * 0.85, min_dim * 0.55)
+                        ball["vx"] = math.cos(direction) * launch
+                        ball["vy"] = math.sin(direction) * launch
+                        ball["phase"] = 0.60
+                    else:
+                        ball["vx"] -= ball["vx"] * 0.5
+                        ball["vy"] = -abs(ball["vy"]) * 0.35 - min_dim * 0.05
             # shatter glass: a first hit cracks a shard, a second detaches it
             for fragment in glass:
                 if fragment["state"] not in ("intact", "cracked"):
@@ -1145,7 +1202,27 @@ def _simulate_multiplier(width, height, frames, fps, rng):
         balls.extend(new_balls)
         glass_particles = _decay_particles(glass_particles, gravity, dt)
 
-        if reset_timer is None and _glass_broken_ratio(glass) > 0.8:
+        broken_ratio = _glass_broken_ratio(glass)
+        # once most of the pane is gone the remaining shards lose their grip
+        if collapse_timer is None and 0.55 < broken_ratio <= 0.8:
+            collapse_timer = 0.0
+        if collapse_timer is not None and broken_ratio <= 0.8:
+            collapse_timer -= dt
+            if collapse_timer <= 0.0:
+                for fragment in glass:
+                    if fragment["state"] == "intact":
+                        demo = {"vx": float(rng.uniform(-0.12, 0.12)) * min_dim,
+                                "vy": min_dim * 0.22}
+                        _hit_glass_fragment(fragment, demo, rng, min_dim, seconds)
+                        _hit_glass_fragment(fragment, demo, rng, min_dim, seconds)
+                        glass_particles.extend(_burst(
+                            {"x": fragment["origin"][0], "y": fragment["origin"][1]},
+                            rng, fragment["fill"])[:4])
+                        break
+                collapse_timer = 0.12
+        if broken_ratio > 0.8:
+            collapse_timer = None
+        if reset_timer is None and broken_ratio > 0.8:
             reset_timer = 2.0
         if reset_timer is not None:
             reset_timer -= dt
@@ -1154,6 +1231,7 @@ def _simulate_multiplier(width, height, frames, fps, rng):
                 glass_particles.clear()
                 glass_fade = 0.0
                 reset_timer = None
+                collapse_timer = None
         if glass_fade < 1.0:
             glass_fade = min(1.0, glass_fade + dt / 0.9)
 
@@ -1327,6 +1405,12 @@ def _draw_glossy_ball_pil(draw, ball):
                  fill=_shade(base, 1.7))
 
 
+def _visible_multipliers(state):
+    """Hidden chips stay invisible until the covering shard has fallen away."""
+    return [chip for chip in state.get("multipliers", ())
+            if not (chip.get("hidden") and not chip.get("revealed"))]
+
+
 def _draw_multiplier_cv2(width, height, cx, cy, state):
     frame = np.empty((height, width, 3), dtype=np.uint8)
     frame[:] = BG
@@ -1353,12 +1437,13 @@ def _draw_multiplier_cv2(width, height, cx, cy, state):
     # glass is the nearest layer over the arcs and balls
     frame = _draw_glass(frame, state.get("glass", []),
                         state.get("glass_fade", 1.0), width, height)
-    for chip in state["multipliers"]:
+    chips = _visible_multipliers(state)
+    for chip in chips:
         spot = (int(round(chip["x"])), int(round(chip["y"])))
         radius = max(2, int(round(chip["radius"])))
         cv2.circle(frame, spot, radius, _shade(chip["color"], 0.22), -1, cv2.LINE_AA)
         cv2.circle(frame, spot, radius, _shade(chip["color"], 1.0), 2, cv2.LINE_AA)
-    for chip in state["multipliers"]:
+    for chip in chips:
         _draw_text(frame, chip["label"], (chip["x"], chip["y"]),
                    int(chip["radius"] * 1.25), (255, 255, 255), 0.95)
     for spark in state.get("glass_particles", ()):
@@ -1397,14 +1482,15 @@ def _draw_multiplier_pil(width, height, cx, cy, state):
                         state.get("glass_fade", 1.0), width, height)
     image = Image.fromarray(frame)
     draw = ImageDraw.Draw(image)
-    for chip in state["multipliers"]:
+    chips = _visible_multipliers(state)
+    for chip in chips:
         radius = max(2.0, chip["radius"])
         draw.ellipse((chip["x"] - radius, chip["y"] - radius,
                       chip["x"] + radius, chip["y"] + radius),
                      fill=_shade(chip["color"], 0.22),
                      outline=_shade(chip["color"], 1.0), width=2)
     frame = np.array(image)
-    for chip in state["multipliers"]:
+    for chip in chips:
         frame = _draw_text(frame, chip["label"], (chip["x"], chip["y"]),
                            int(chip["radius"] * 1.25), (255, 255, 255), 0.95)
     image = Image.fromarray(frame)
@@ -1425,17 +1511,30 @@ def _draw_multiplier_scene(width, height, cx, cy, state):
 
 # --- simulation (rings / tunnel) -------------------------------------------
 
+def _tunnel_base_speed(min_dim):
+    return min_dim * 0.45 * 0.85
+
+
 def _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim):
-    """Aim a fast ball at the innermost gap so the spiral can be eaten from inside."""
+    """Spawn in the centre and leave through the inner slit at a calm speed."""
     if not rings:
         _reset_ball(ball, rng, cx, cy, min_dim)
         return
     angle = math.radians(rings[0]["gap_center"] +
-                         float(rng.uniform(-7.0, 7.0)))
-    speed = min_dim * float(rng.uniform(0.78, 0.95))
+                         float(rng.uniform(-6.0, 6.0)))
+    speed = _tunnel_base_speed(min_dim)
     ball["x"], ball["y"] = cx, cy
     ball["vx"] = math.cos(angle) * speed
     ball["vy"] = math.sin(angle) * speed
+
+
+def _normalize_ball_speed(ball, speed):
+    norm = math.hypot(ball["vx"], ball["vy"])
+    if norm <= 1e-9:
+        ball["vx"], ball["vy"] = speed, 0.0
+        return
+    ball["vx"] *= speed / norm
+    ball["vy"] *= speed / norm
 
 
 def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
@@ -1443,16 +1542,20 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
     cx, cy = width / 2.0, height / 2.0
     min_dim = float(min(width, height))
     ball_r = max(3.0, min_dim * 0.018)
-    gravity = min_dim * (0.28 if kind == "tunnel" else 0.9)
+    tunnel = kind == "tunnel"
+    gravity = 0.0 if tunnel else min_dim * 0.9
+    debris_gravity = min_dim * 0.9
+    base_speed = _tunnel_base_speed(min_dim) if tunnel else 0.0
     rings = make_rings(rng, min_dim)
+    spin_dir = (1.0 if rings and rings[0]["speed"] >= 0.0 else -1.0)
     ball = {"x": cx, "y": cy, "vx": 0.0, "vy": 0.0}
     _reset_ball(ball, rng, cx, cy, min_dim)
-    if kind == "tunnel":         # the tunnel starts from its very centre
+    if tunnel:                   # the tunnel starts from its very centre
         _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim)
     trail = []
     particles = []
     dt = 1.0 / max(1, fps)
-    substeps = 3 if kind == "tunnel" else 2
+    substeps = 3 if tunnel else 2
 
     for frame_index in range(frames):
         seconds = frame_index * dt
@@ -1473,10 +1576,20 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
             if _in_gap(angle, rings[0]):
                 particles.extend(_burst(ball, rng, rings[0]["color"]))
                 rings.pop(0)
+                if tunnel:
+                    spin_dir *= -1.0
+                    if rings:
+                        _reverse_ring_spin(rings, seconds)
+                    # constant speed, but the exit direction jumps by up to ±25°
+                    direction = math.atan2(ball["vy"], ball["vx"]) + \
+                        math.radians(float(rng.uniform(-25.0, 25.0)))
+                    ball["vx"] = math.cos(direction) * base_speed
+                    ball["vy"] = math.sin(direction) * base_speed
                 if not rings:
                     rings = make_rings(rng, min_dim)
                     # a new batch starts from the centre, not from the escape point
-                    if kind == "tunnel":
+                    if tunnel:
+                        spin_dir = 1.0 if rings[0]["speed"] >= 0.0 else -1.0
                         _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim)
                     else:
                         _reset_ball(ball, rng, cx, cy, min_dim)
@@ -1489,13 +1602,24 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
                 if normal_speed > 0.0:
                     ball["vx"] -= 2.0 * normal_speed * nx
                     ball["vy"] -= 2.0 * normal_speed * ny
-                ball["vx"] *= 0.995
-                ball["vy"] *= 0.995
+                if tunnel:
+                    # keep the calmer reference speed and gently lean toward the slit
+                    delta = ((rings[0]["gap_center"] - angle + 180.0) % 360.0) - 180.0
+                    turn = math.radians(max(-35.0, min(35.0, delta * 0.55)))
+                    cos_turn, sin_turn = math.cos(turn), math.sin(turn)
+                    ball["vx"], ball["vy"] = (
+                        ball["vx"] * cos_turn - ball["vy"] * sin_turn,
+                        ball["vx"] * sin_turn + ball["vy"] * cos_turn)
+                    _normalize_ball_speed(ball, base_speed)
+                else:
+                    ball["vx"] *= 0.995
+                    ball["vy"] *= 0.995
         trail.append((ball["x"], ball["y"]))
-        del trail[:-(22 if kind == "tunnel" else 12)]
-        particles = _decay_particles(particles, gravity, dt)
+        del trail[:-(22 if tunnel else 12)]
+        particles = _decay_particles(particles, debris_gravity, dt)
         yield {"kind": kind, "rings": list(rings), "ball": dict(ball),
-               "trail": list(trail), "particles": list(particles), "ball_r": ball_r}
+               "trail": list(trail), "particles": list(particles),
+               "ball_r": ball_r, "spin_dir": spin_dir}
 
 
 def _simulate(width, height, frames, fps, rng):
@@ -1595,8 +1719,10 @@ def _still_state(style, width, height, phase, seed):
         for chip in multipliers:
             chip["angle"] = (chip["angle"] + chip["speed"] * float(phase)) % 360.0
             _place_multiplier(chip, cx, cy)
-        balls = [_multiplier_ball(rng, width, height, min_dim, inside=True)
-                 for _ in range(8)]
+        # the reference starts with exactly one hero ball at the left rim
+        balls = [_multiplier_ball(rng, width, height, min_dim)]
+        balls[0]["x"] = cx - min_dim * 0.45 * 0.62
+        balls[0]["y"] = cy + min_dim * 0.45 * 0.42
         # show the mechanic in the preview: some shards cracked, one already falling
         demo_ball = {"vx": 0.0, "vy": min_dim * 0.2}
         for index, fragment in enumerate(glass[:3]):

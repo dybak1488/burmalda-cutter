@@ -320,6 +320,88 @@ class RetentionStyleTests(unittest.TestCase):
                                 for fragment in state["glass"])
                             for state in states[first_broken:first_reset + 5]))
 
+    def test_multiplier_bowl_chips_and_left_start_trajectory(self):
+        from moments import retention as retention_module
+        width, height = 360, 640
+        cx, cy = width / 2.0, height / 2.0
+        r_max = min(width, height) * 0.45
+        arcs, chips, _glass = retention_module._make_multiplier_world(
+            np.random.default_rng(4), width, height)
+        self.assertEqual(len(arcs), 6)
+        radii = [arc["radius"] for arc in arcs]
+        self.assertEqual(radii, sorted(radii))
+        for arc in arcs:
+            self.assertEqual(arc["span"], 195.0, "чаша должна быть почти полукольцом")
+            self.assertEqual(arc["start"], 352.5)
+            self.assertEqual(arc["speed"], 0.0, "чаша должна быть неподвижной")
+        self.assertAlmostEqual(radii[0], r_max * 0.24, delta=1.0)
+        self.assertAlmostEqual(radii[-1], r_max * 0.82, delta=1.0)
+        corridor = (radii[-1] - radii[0]) / 5.0
+        self.assertAlmostEqual(corridor, r_max * 0.116, delta=1.0)
+
+        self.assertEqual(len(chips), 5)
+        first = chips[0]
+        self.assertEqual(first["label"], "x3")
+        self.assertFalse(first["hidden"], "первый x3 должен быть открыт")
+        self.assertTrue(first["revealed"])
+        self.assertAlmostEqual(first["x"], cx + r_max * 0.08, delta=1.0)
+        self.assertAlmostEqual(first["y"], cy + r_max * 0.65, delta=1.0)
+        ladder = chips[1:]
+        self.assertEqual([chip["label"] for chip in ladder],
+                         ["x3", "x4", "x5", "x6"])
+        for chip in ladder:
+            self.assertTrue(chip["hidden"], "лестница множителей живёт за стеклом")
+            self.assertFalse(chip["revealed"])
+            self.assertGreater(chip["x"], cx, "бонусы должны быть в правой половине")
+        self.assertTrue(all(a["x"] <= b["x"] and a["y"] >= b["y"]
+                            for a, b in zip(ladder, ladder[1:])),
+                        "лестница должна подниматься вправо-вверх")
+
+        ball = retention_module._multiplier_ball(
+            np.random.default_rng(3), width, height, float(min(width, height)))
+        self.assertAlmostEqual(ball["x"], cx - r_max * 0.82, places=5)
+        self.assertAlmostEqual(ball["y"], cy - r_max * 0.15, places=5)
+        self.assertGreater(ball["vx"], 0.0, "стартовый бросок идёт вправо")
+        self.assertGreater(ball["vy"], 0.0, "стартовый бросок идёт вниз")
+        self.assertGreater(ball["vy"], ball["vx"],
+                           "шарик должен катиться вниз по внешнему каналу")
+
+        states = list(retention_module._simulate_multiplier(
+            540, 360, 400, 30, np.random.default_rng(9)))
+        first_state = states[0]
+        self.assertEqual(len(first_state["balls"]), 1,
+                         "в арене должен стартовать ровно один шар")
+        start = first_state["balls"][0]
+        self.assertGreater(start["vx"], 0.0)
+        self.assertGreater(start["vy"], 0.0)
+        early = states[8]
+        later_ball = early["balls"][0]
+        self.assertGreater(later_ball["x"], start["x"],
+                           "шар должен уходить вправо")
+        self.assertGreater(later_ball["y"], start["y"],
+                           "шар должен прокатиться вниз к шести часам")
+
+        split_frame = next((index for index, state in enumerate(states)
+                            if len(state["balls"]) > 1), None)
+        self.assertIsNotNone(split_frame, "первый x3 не сработал")
+        self.assertLess(split_frame, 90,
+                        "первый x3 должен сработать на нижней дуге")
+        split_state = states[split_frame]
+        self.assertTrue(any(ball["vx"] < 0.0 and ball["vy"] < 0.0
+                            for ball in split_state["balls"]),
+                        "после множителя шар должен уйти вверх-влево")
+        self.assertLess(states[-1]["multipliers"][0]["charges"], 6,
+                        "нижний x3 должен быть израсходован")
+
+        reveal_frame = next(
+            (index for index, state in enumerate(states)
+             if any(chip["hidden"] and chip["revealed"]
+                    for chip in state["multipliers"])), None)
+        self.assertIsNotNone(reveal_frame, "стекло не открыло бонусные множители")
+        self.assertTrue(any(retention_module._glass_broken_ratio(state["glass"]) > 0.8
+                            for state in states),
+                        "умножившиеся шары не пробили витраж")
+
     def test_multiplier_balls_never_escape_the_arena(self):
         from moments import retention as retention_module
         width, height = 180, 320
@@ -380,30 +462,61 @@ class RetentionStyleTests(unittest.TestCase):
                                   ball["y"] - height / 2.0)
             self.assertLessEqual(distance, arena + 1e-6)
 
-    def test_tunnel_has_dense_spiral_rings_and_gets_eaten(self):
+    def test_tunnel_has_narrow_spiral_rings_and_gets_eaten(self):
         from moments import retention as retention_module
         rng = np.random.default_rng(7)
         rings = retention_module._make_tunnel(rng, 640.0)
-        self.assertGreaterEqual(len(rings), 28)
-        self.assertLessEqual(len(rings), 30)
+        self.assertGreaterEqual(len(rings), 26)
+        self.assertLessEqual(len(rings), 28)
         for ring in rings:
-            self.assertAlmostEqual(ring["gap_width"], 60.0)
+            self.assertGreaterEqual(ring["gap_width"], 26.0)
+            self.assertLessEqual(ring["gap_width"], 30.0,
+                                 "щель должна быть узкой, а не широким сектором")
         radii = [ring["radius"] for ring in rings]
         self.assertEqual(radii, sorted(radii))
-        self.assertAlmostEqual(radii[0], 640.0 * 0.45 * 0.22, delta=1.0)
+        self.assertAlmostEqual(radii[0], 640.0 * 0.45 * 0.24, delta=1.0)
         self.assertAlmostEqual(radii[-1], 640.0 * 0.45, delta=1.0)
         offsets = [(rings[index + 1]["gap_base"] - rings[index]["gap_base"]) % 360.0
                    for index in range(len(rings) - 1)]
-        self.assertGreater(min(offsets), 1.0)       # a fixed spiral, not random gaps
+        self.assertTrue(all(abs(offset - 12.0) < 1e-6 for offset in offsets),
+                        "кольца должны сдвигаться ровно на 12°, образуя спираль")
+        speeds = [ring["speed"] for ring in rings]
+        self.assertTrue(all(speed > 0.0 for speed in speeds)
+                        or all(speed < 0.0 for speed in speeds))
+        self.assertAlmostEqual(abs(speeds[0]), 32.0, delta=0.5)
+        self.assertAlmostEqual(abs(speeds[-1]), 18.0, delta=0.5)
+        self.assertTrue(all(abs(a) >= abs(b) for a, b in zip(speeds, speeds[1:])),
+                        "внутренние кольца должны вращаться быстрее внешних")
         inner, outer = rings[0]["color"], rings[-1]["color"]
         self.assertGreater(min(inner), 200)         # inner rings are white/cyan
         self.assertGreater(outer[0], outer[1])      # outer rings burn red/coral
 
         states = list(retention_module._simulate_loop(
-            360, 640, 240, 60, np.random.default_rng(5),
+            360, 640, 120, 60, np.random.default_rng(5),
             retention_module._make_tunnel, "tunnel"))
-        self.assertLess(len(states[-1]["rings"]), len(states[0]["rings"]))
-        self.assertLessEqual(len(states[-1]["rings"]), 26)
+        destroyed = len(states[0]["rings"]) - len(states[-1]["rings"])
+        self.assertGreaterEqual(destroyed, 2,
+                                "за 2 секунды шарик должен пробить минимум два кольца")
+        flips = sum(1 for previous, state in zip(states, states[1:])
+                    if len(state["rings"]) < len(previous["rings"]))
+        self.assertGreaterEqual(flips, 2)
+        for previous, state in zip(states, states[1:]):
+            if len(state["rings"]) < len(previous["rings"]):
+                self.assertNotEqual(state["spin_dir"], previous["spin_dir"],
+                                    "после пробития кольца вращение должно "
+                                    "разворачиваться")
+        base_speed = retention_module._tunnel_base_speed(360.0)
+        for state in states:
+            ball = state["ball"]
+            self.assertAlmostEqual(math.hypot(ball["vx"], ball["vy"]),
+                                   base_speed, delta=1e-4,
+                                   msg="скорость шарика должна оставаться "
+                                       "постоянной после отскоков")
+        travelled = max(math.hypot(state["ball"]["x"] - 180,
+                                   state["ball"]["y"] - 320)
+                        for state in states)
+        self.assertGreater(travelled, 25.0,
+                           "шарик не должен висеть в центре без движения")
         for state in states:
             ball = state["ball"]
             distance = math.hypot(ball["x"] - 180, ball["y"] - 320)

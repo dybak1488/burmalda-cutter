@@ -489,7 +489,7 @@ class RetentionGL:
         self.bloom_fbo_a.clear(0.0, 0.0, 0.0, 1.0)
         self.scene_tex.use(0)
         self.bright_prog["u_tex"].value = 0
-        self.bright_prog["u_threshold"].value = 0.72
+        self.bright_prog["u_threshold"].value = 0.85
         self.vao_bright.render(moderngl.TRIANGLE_STRIP)
         # horizontal blur
         self.bloom_fbo_b.use()
@@ -512,7 +512,7 @@ class RetentionGL:
         self.bloom_a.use(1)
         self.composite_prog["u_scene"].value = 0
         self.composite_prog["u_bloom"].value = 1
-        self.composite_prog["u_intensity"].value = 0.55
+        self.composite_prog["u_intensity"].value = 0.22
         self.vao_composite.render(moderngl.TRIANGLE_STRIP)
         data = self.final_fbo.read(components=3)
         frame = np.frombuffer(data, dtype=np.uint8).reshape(
@@ -675,8 +675,9 @@ class RetentionGL:
                        (232, 242, 255), seam_alpha)
         if segments:
             self._segments(segments, 1.4, (245, 250, 255), 0.9)
+        chips = ret._visible_multipliers(state)
         self._additive()
-        for chip in state.get("multipliers", ()):
+        for chip in chips:
             self._circle(chip["x"], chip["y"], chip["radius"] * 1.8,
                          chip["color"], 0.18, 0.7)
             self._circle(chip["x"], chip["y"], chip["radius"],
@@ -684,7 +685,7 @@ class RetentionGL:
             self._arc(chip["x"], chip["y"], chip["radius"], 1.6,
                       0.0, TAU, chip["color"], 1.0, 0.0)
         self._alpha_blend()
-        for chip in state.get("multipliers", ()):
+        for chip in chips:
             self._label(chip["label"], int(chip["radius"] * 1.25),
                         (chip["x"], chip["y"]))
         self._additive()
