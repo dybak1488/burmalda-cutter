@@ -1,5 +1,6 @@
 """Процедурная «залипалка» (шарик в кольцах) и её режим компоновки."""
 
+import math
 import os
 import tempfile
 import unittest
@@ -254,6 +255,24 @@ class RetentionStyleTests(unittest.TestCase):
                                        ffmpeg_bin=app.FFMPEG_BIN, style=style)
                 self.assertGreater(os.path.getsize(path), 1024)
                 self.assertEqual(app.probe_video_size(path), (180, 320))
+
+    def test_multiplier_balls_never_escape_the_arena(self):
+        from moments import retention as retention_module
+        width, height = 180, 320
+        arena = retention_module._max_radius(width, height)
+        states = retention_module._simulate_multiplier(
+            width, height, 240, 30, np.random.default_rng(11))
+        checked = 0
+        for state in states:
+            self.assertLessEqual(len(state["balls"]), 60)
+            for ball in state["balls"]:
+                checked += 1
+                distance = math.hypot(ball["x"] - width / 2.0,
+                                      ball["y"] - height / 2.0)
+                self.assertTrue(math.isfinite(distance))
+                self.assertLessEqual(distance, arena + 1e-6,
+                                     "шарик вылетел за пределы R_max")
+        self.assertGreater(checked, 0)
 
     def test_counter_and_multiplier_labels_ignore_system_fonts(self):
         from moments import retention as retention_module

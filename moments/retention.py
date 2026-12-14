@@ -3,9 +3,13 @@
 Four styles share one renderer API:
 
 ``rings``       — a ball bouncing inside 5–6 rotating neon rings with gaps;
-``tunnel``      — the ball eats 22–26 dense concentric rings from the inside out;
-``countdown``   — one big ring and a bouncy counter that decrements on every wall hit;
-``multiplier``  — falling balls bounce off 6–7 rotating arcs and split on x2/x3 chips.
+``tunnel``      — the ball eats 26–30 dense concentric rings from the inside out;
+``countdown``   — one big arena ring and a bouncy counter that decrements on every hit;
+``multiplier``  — balls trapped in a closed arena bounce off 7–8 arcs and split on
+                  x2/x3/x4 chips; the right half of the arena is frosted glass.
+
+Every style fills the whole panel: the outer radius is 90% of the shortest side
+(``R_max = 0.45 * min(width, height)``), and the background is pure black.
 
 Frames are drawn with OpenCV when available and with Pillow otherwise, then piped as
 rawvideo into FFmpeg. Encoding through FFmpeg keeps Windows builds without an OpenCV
@@ -25,7 +29,7 @@ try:                     # OpenCV is optional: Pillow is enough for the fallback
 except Exception:        # pragma: no cover - depends on the local build
     cv2 = None
 
-BG = (9, 13, 22)         # #090d16
+BG = (0, 0, 0)           # pure black, per the reference
 BALL_COLOR = (0, 229, 255)
 NEON = (
     (0, 229, 255),       # cyan
@@ -91,13 +95,20 @@ def _gradient(stops, position):
     return _lerp_color(stops[index], stops[index + 1], scaled - index)
 
 
+def _max_radius(width, height):
+    """Shared arena radius: the animation spans 90% of the shortest panel side."""
+    return max(8.0, int(min(width, height) * 0.45))
+
+
 # --- shared physics helpers -------------------------------------------------
 
 def _make_rings(rng, min_dim):
     """5–6 concentric rings, each with its own radius, gap and rotation speed."""
     count = int(rng.integers(5, 7))
-    base = min_dim * rng.uniform(0.15, 0.18)
-    step = min_dim * rng.uniform(0.045, 0.055)
+    r_max = min_dim * 0.45
+    outer = r_max * rng.uniform(0.94, 1.0)
+    base = outer * rng.uniform(0.34, 0.42)
+    step = (outer - base) / max(1, count - 1)
     rings = []
     for index in range(count):
         radius = base + step * index + rng.uniform(-1.0, 1.0)
@@ -114,19 +125,23 @@ def _make_rings(rng, min_dim):
 
 
 def _make_tunnel(rng, min_dim):
-    """22–26 thin rings: white/cyan in the centre, red/orange at the outside."""
-    count = int(rng.integers(22, 27))
-    inner = min_dim * rng.uniform(0.05, 0.07)
-    outer = min_dim * rng.uniform(0.42, 0.47)
+    """26–30 dense thin rings filling R_max, with a spiralling gap offset."""
+    count = int(rng.integers(26, 31))
+    r_max = min_dim * 0.45
+    inner = r_max * rng.uniform(0.14, 0.18)
+    outer = r_max
     step = (outer - inner) / max(1, count - 1)
+    spiral = float(rng.uniform(8.0, 14.0))       # degrees per ring -> spiral corridor
+    gap_base = float(rng.uniform(0.0, 360.0))
+    speed = float(rng.uniform(18.0, 40.0))       # one speed keeps the spiral aligned
     rings = []
     for index in range(count):
         position = index / float(max(1, count - 1))
         rings.append({
             "radius": inner + step * index,
-            "gap_base": float(rng.uniform(0.0, 360.0)),
-            "gap_width": float(rng.uniform(52.0, 58.0)),
-            "speed": float(rng.uniform(16.0, 46.0)),
+            "gap_base": (gap_base + spiral * index) % 360.0,
+            "gap_width": float(rng.uniform(50.0, 58.0)),
+            "speed": speed,
             "color": _gradient(TUNNEL_STOPS, position),
             "gap_center": 0.0,
         })
@@ -218,7 +233,7 @@ def _label_rgba(text, size, color):
         scale = target / float(image.height)
         image = image.resize((max(1, int(round(image.width * scale))), target),
                              Image.LANCZOS)
-    return np.asarray(image)
+    return np.array(image)
 
 
 def _blit(frame, label, center, alpha=1.0):
@@ -249,7 +264,7 @@ def _draw_text(frame, text, center, size, color, alpha=1.0):
 # --- rings / tunnel drawing -------------------------------------------------
 
 def _draw_cv2(width, height, cx, cy, rings, ball, trail, particles, ball_r,
-              ring_scale=1.0, ball_color=BALL_COLOR):
+              ring_scale=1.0, ball_color=BALL_COLOR, teardrop=False):
     frame = np.empty((height, width, 3), dtype=np.uint8)
     frame[:] = BG
     thickness = max(1, int(min(width, height) * 0.006 * ring_scale))
@@ -262,11 +277,24 @@ def _draw_cv2(width, height, cx, cy, rings, ball, trail, particles, ball_r,
                     _shade(ring["color"], 0.35), thickness * 3, cv2.LINE_AA)
         cv2.ellipse(frame, center, (radius, radius), 0, start, start + span,
                     _shade(ring["color"], 0.95), thickness, cv2.LINE_AA)
-    for index, (x, y) in enumerate(trail):
-        fade = (index + 1.0) / max(1, len(trail))
-        radius = max(1, int(round(ball_r * (0.30 + 0.45 * fade))))
-        cv2.circle(frame, (int(round(x)), int(round(y))), radius,
-                   _shade(ball_color, 0.12 + 0.45 * fade), -1, cv2.LINE_AA)
+    if teardrop and len(trail) > 1:
+        # bright droplet tail: thin at the start, thick and glowing near the ball
+        points = [(int(round(x)), int(round(y))) for x, y in trail]
+        for index in range(1, len(points)):
+            fade = index / float(len(points))
+            cv2.line(frame, points[index - 1], points[index],
+                     _shade(ball_color, 0.10 + 0.55 * fade),
+                     max(1, int(round(ball_r * (0.22 + 0.85 * fade)))),
+                     cv2.LINE_AA)
+        head = points[-1]
+        cv2.circle(frame, head, max(1, int(round(ball_r * 1.9))),
+                   _shade(ball_color, 0.35), -1, cv2.LINE_AA)
+    else:
+        for index, (x, y) in enumerate(trail):
+            fade = (index + 1.0) / max(1, len(trail))
+            radius = max(1, int(round(ball_r * (0.30 + 0.45 * fade))))
+            cv2.circle(frame, (int(round(x)), int(round(y))), radius,
+                       _shade(ball_color, 0.12 + 0.45 * fade), -1, cv2.LINE_AA)
     for spark in particles:
         fade = max(0.0, spark["life"] / spark["total"])
         cv2.circle(frame, (int(round(spark["x"])), int(round(spark["y"]))),
@@ -281,7 +309,7 @@ def _draw_cv2(width, height, cx, cy, rings, ball, trail, particles, ball_r,
 
 
 def _draw_pil(width, height, cx, cy, rings, ball, trail, particles, ball_r,
-              ring_scale=1.0, ball_color=BALL_COLOR):
+              ring_scale=1.0, ball_color=BALL_COLOR, teardrop=False):
     image = Image.new("RGB", (width, height), BG)
     draw = ImageDraw.Draw(image)
     thickness = max(1, int(min(width, height) * 0.006 * ring_scale))
@@ -292,11 +320,24 @@ def _draw_pil(width, height, cx, cy, rings, ball, trail, particles, ball_r,
         end = start + 360.0 - ring["gap_width"]
         draw.arc(box, start, end, fill=_shade(ring["color"], 0.35), width=thickness * 3)
         draw.arc(box, start, end, fill=_shade(ring["color"], 0.95), width=thickness)
-    for index, (x, y) in enumerate(trail):
-        fade = (index + 1.0) / max(1, len(trail))
-        radius = max(1.0, ball_r * (0.30 + 0.45 * fade))
-        draw.ellipse((x - radius, y - radius, x + radius, y + radius),
-                     fill=_shade(ball_color, 0.12 + 0.45 * fade))
+    if teardrop and len(trail) > 1:
+        points = [(float(x), float(y)) for x, y in trail]
+        for index in range(1, len(points)):
+            fade = index / float(len(points))
+            draw.line([points[index - 1], points[index]],
+                      fill=_shade(ball_color, 0.10 + 0.55 * fade),
+                      width=max(1, int(round(ball_r * (0.22 + 0.85 * fade)))))
+        head = points[-1]
+        head_r = max(1.0, ball_r * 1.9)
+        draw.ellipse((head[0] - head_r, head[1] - head_r,
+                      head[0] + head_r, head[1] + head_r),
+                     fill=_shade(ball_color, 0.35))
+    else:
+        for index, (x, y) in enumerate(trail):
+            fade = (index + 1.0) / max(1, len(trail))
+            radius = max(1.0, ball_r * (0.30 + 0.45 * fade))
+            draw.ellipse((x - radius, y - radius, x + radius, y + radius),
+                         fill=_shade(ball_color, 0.12 + 0.45 * fade))
     for spark in particles:
         fade = max(0.0, spark["life"] / spark["total"])
         radius = max(1.0, ball_r * 0.18 * fade)
@@ -308,21 +349,21 @@ def _draw_pil(width, height, cx, cy, rings, ball, trail, particles, ball_r,
                           (1.0, (255, 255, 255))):
         radius = ball_r * factor
         draw.ellipse((bx - radius, by - radius, bx + radius, by + radius), fill=color)
-    return np.asarray(image)
+    return np.array(image)
 
 
 def _draw_rings_scene(width, height, cx, cy, rings, ball, trail, particles, ball_r,
-                      ring_scale=1.0, ball_color=BALL_COLOR):
+                      ring_scale=1.0, ball_color=BALL_COLOR, teardrop=False):
     drawer = _draw_cv2 if cv2 is not None else _draw_pil
     return drawer(width, height, cx, cy, rings, ball, trail, particles, ball_r,
-                  ring_scale, ball_color)
+                  ring_scale, ball_color, teardrop)
 
 
 # --- countdown --------------------------------------------------------------
 
 def _make_countdown_ring(rng, min_dim):
     return {
-        "radius": min_dim * 0.36,
+        "radius": min_dim * 0.45,          # R_max: the ring fills the whole panel
         "gap_base": float(rng.uniform(0.0, 360.0)),
         "gap_width": 35.0,
         "speed": float(rng.uniform(30.0, 60.0) * (1 if rng.random() < 0.5 else -1)),
@@ -388,11 +429,20 @@ def _simulate_countdown(width, height, frames, fps, rng):
                 state["count"] = max(0, state["count"] - 1)
                 state["speed_boost"] = min(1.8, boost * 1.015)
                 state["color_index"] = (state["color_index"] + 1) % len(NEON)
-                state["flashes"].append({
-                    "x": ball["x"] + nx * state["ball_r"],
-                    "y": ball["y"] + ny * state["ball_r"],
-                    "life": 0.22, "total": 0.22, "color": ring["color"],
-                })
+                # a handful of glowing dots left on the rim at the impact point
+                impact_x = ball["x"] + nx * state["ball_r"]
+                impact_y = ball["y"] + ny * state["ball_r"]
+                tangent = math.atan2(ny, nx) + math.pi * 0.5
+                for _ in range(int(rng.integers(6, 10))):
+                    drift = rng.uniform(-1.0, 1.0) * rng.uniform(20.0, 90.0)
+                    life = float(rng.uniform(0.35, 0.7))
+                    state["flashes"].append({
+                        "x": impact_x + rng.uniform(-2.0, 2.0),
+                        "y": impact_y + rng.uniform(-2.0, 2.0),
+                        "vx": math.cos(tangent) * drift,
+                        "vy": math.sin(tangent) * drift,
+                        "life": life, "total": life, "color": ring["color"],
+                    })
                 if state["count"] == 0:
                     state["particles"].extend(_burst(ball, rng, ring["color"]))
                     _reset_countdown_round(state, rng, cx, cy, min_dim)
@@ -400,6 +450,10 @@ def _simulate_countdown(width, height, frames, fps, rng):
         del state["trail"][:-18]
         state["particles"] = _decay_particles(state["particles"], gravity, dt)
         for flash in state["flashes"]:
+            flash["x"] += flash["vx"] * dt
+            flash["y"] += flash["vy"] * dt
+            flash["vx"] *= 0.96
+            flash["vy"] *= 0.96
             flash["life"] -= dt
         state["flashes"] = [flash for flash in state["flashes"] if flash["life"] > 0.0]
         yield {"kind": "countdown", "ring": state["ring"],
@@ -423,12 +477,15 @@ def _draw_countdown_cv2(width, height, cx, cy, state):
     cv2.ellipse(frame, center, (radius, radius), 0, start, start + span,
                 _shade(ring["color"], 0.95), thickness, cv2.LINE_AA)
     _draw_text(frame, str(state["count"]), (cx, cy),
-               int(min(width, height) * 0.34), (255, 255, 255), 0.34)
+               int(min(width, height) * 0.36), (255, 255, 255), 0.82)
     for flash in state["flashes"]:
         fade = max(0.0, flash["life"] / flash["total"])
-        cv2.circle(frame, (int(round(flash["x"])), int(round(flash["y"]))),
-                   max(1, int(round(state["ball_r"] * 2.4 * fade))),
-                   _shade(flash["color"], 0.4 + 0.6 * fade), -1, cv2.LINE_AA)
+        spot = (int(round(flash["x"])), int(round(flash["y"])))
+        glow = max(1, int(round(state["ball_r"] * (0.55 + 0.65 * fade))))
+        cv2.circle(frame, spot, glow, _shade(flash["color"], 0.35 + 0.35 * fade),
+                   -1, cv2.LINE_AA)
+        cv2.circle(frame, spot, max(1, int(round(glow * 0.45))),
+                   _shade(flash["color"], 0.95 + 0.45 * fade), -1, cv2.LINE_AA)
     return _draw_balls_cv2(frame, state, cx, cy)
 
 
@@ -445,14 +502,18 @@ def _draw_countdown_pil(width, height, cx, cy, state):
     draw.arc(box, start, end, fill=_shade(ring["color"], 0.95), width=thickness)
     for flash in state["flashes"]:
         fade = max(0.0, flash["life"] / flash["total"])
-        spot = max(1.0, state["ball_r"] * 2.4 * fade)
-        draw.ellipse((flash["x"] - spot, flash["y"] - spot,
-                      flash["x"] + spot, flash["y"] + spot),
-                     fill=_shade(flash["color"], 0.4 + 0.6 * fade))
-    frame = np.asarray(image)
+        glow = max(1.0, state["ball_r"] * (0.55 + 0.65 * fade))
+        draw.ellipse((flash["x"] - glow, flash["y"] - glow,
+                      flash["x"] + glow, flash["y"] + glow),
+                     fill=_shade(flash["color"], 0.35 + 0.35 * fade))
+        core = max(1.0, glow * 0.45)
+        draw.ellipse((flash["x"] - core, flash["y"] - core,
+                      flash["x"] + core, flash["y"] + core),
+                     fill=_shade(flash["color"], 0.95 + 0.45 * fade))
+    frame = np.array(image)
     frame = _draw_balls_pil(frame, state, width, height)
     return _draw_text(frame, str(state["count"]), (cx, cy),
-                      int(min(width, height) * 0.34), (255, 255, 255), 0.34)
+                      int(min(width, height) * 0.36), (255, 255, 255), 0.82)
 
 
 def _draw_balls_cv2(frame, state, cx, cy):
@@ -500,7 +561,7 @@ def _draw_balls_pil(frame, state, width, height):
                          (1.0, (255, 255, 255))):
         radius = ball_r * factor
         draw.ellipse((bx - radius, by - radius, bx + radius, by + radius), fill=fill)
-    return np.asarray(image)
+    return np.array(image)
 
 
 def _draw_countdown_scene(width, height, cx, cy, state):
@@ -520,28 +581,30 @@ def _place_multiplier(chip, cx, cy):
 def _make_multiplier_world(rng, width, height):
     cx, cy = width / 2.0, height / 2.0
     min_dim = float(min(width, height))
-    arc_count = int(rng.integers(6, 8))
+    r_max = min_dim * 0.45
+    arc_count = int(rng.integers(7, 9))
+    base_gap = float(rng.uniform(0.0, 360.0))
     arcs = []
     for index in range(arc_count):
+        position = index / float(max(1, arc_count - 1))
         arcs.append({
-            "radius": min_dim * (0.13 + 0.042 * index),
-            "span": 200.0,
-            "start": float(rng.uniform(0.0, 360.0)),
-            "speed": float(rng.uniform(10.0, 30.0) * (1 if rng.random() < 0.5 else -1)),
+            "radius": r_max * (0.28 + 0.57 * position),
+            "span": float(rng.uniform(200.0, 220.0)),
+            "start": (base_gap + index * rng.uniform(-25.0, 25.0)) % 360.0,
+            "speed": float(rng.uniform(8.0, 26.0) * (1 if rng.random() < 0.5 else -1)),
             "color": NEON[index % len(NEON)],
         })
     chip_radius = max(4.0, min_dim * 0.042)
     labels = ("x2", "x3", "x4")
     chip_count = int(rng.integers(3, 5))
-    base_angle = rng.uniform(0.0, 360.0)
+    base_angle = float(rng.uniform(0.0, 360.0))
     multipliers = []
     for index in range(chip_count):
-        # spread the chips around the circle so their labels never stack on top of each other
+        # evenly spaced static chips in the central bowl: labels can never collide
         chip = {
-            "angle": (base_angle + index * 360.0 / chip_count
-                      + rng.uniform(-22.0, 22.0)) % 360.0,
-            "orbit": min_dim * (0.10 + 0.055 * (index % 3)) * rng.uniform(0.9, 1.1),
-            "speed": float(rng.uniform(6.0, 16.0) * (1 if rng.random() < 0.5 else -1)),
+            "angle": (base_angle + index * 360.0 / chip_count) % 360.0,
+            "orbit": r_max * (0.42 + 0.07 * (index % 2)),
+            "speed": 0.0,
             "label": labels[index % len(labels)],
             "radius": chip_radius,
             "color": NEON[(index + 1) % len(NEON)],
@@ -551,39 +614,64 @@ def _make_multiplier_world(rng, width, height):
 
 
 def _multiplier_ball(rng, width, height, min_dim, inside=False):
+    """Spawn a ball inside the closed arena, near the top edge."""
     radius = max(2.0, min_dim * 0.012) * rng.uniform(0.8, 1.35)
+    cx, cy = width / 2.0, height / 2.0
+    r_max = min_dim * 0.45
     if inside:
-        y = float(rng.uniform(radius, height * 0.72))
+        offset = r_max * rng.uniform(-0.25, 0.75)
     else:
-        y = float(rng.uniform(-height * 0.5, 0.0))
+        offset = r_max * rng.uniform(0.55, 0.92)
+    y = cy - offset
+    half = max(0.0, math.sqrt(max(0.0, r_max * r_max - offset * offset)) - radius)
     return {
-        "x": float(rng.uniform(radius, max(radius + 1.0, width - radius))),
-        "y": y,
+        "x": cx + float(rng.uniform(-half, half)),
+        "y": float(y),
         "vx": float(rng.uniform(-0.12, 0.12) * min_dim),
-        "vy": float(rng.uniform(0.15, 0.35) * min_dim),
+        "vy": float(rng.uniform(0.10, 0.30) * min_dim),
         "r": float(radius),
         "color": NEON[int(rng.integers(0, len(NEON)))],
         "last_split": -10.0,
     }
 
 
+def _reflect_inside_arena(ball, cx, cy, r_max):
+    """Hard outer boundary: reflect inward and snap onto the arena rim."""
+    dx, dy = ball["x"] - cx, ball["y"] - cy
+    distance = math.hypot(dx, dy)
+    limit = r_max - ball["r"]
+    if distance <= limit:
+        return False
+    if distance <= 1e-6:                       # degenerate: push straight down
+        dx, dy, distance = 0.0, 1.0, 1.0
+    nx, ny = dx / distance, dy / distance
+    ball["x"] = cx + nx * limit
+    ball["y"] = cy + ny * limit
+    radial = ball["vx"] * nx + ball["vy"] * ny
+    if radial > 0.0:
+        ball["vx"] -= 2.0 * radial * nx
+        ball["vy"] -= 2.0 * radial * ny
+    ball["vx"] *= 0.995
+    ball["vy"] *= 0.995
+    return True
+
+
 def _simulate_multiplier(width, height, frames, fps, rng):
     cx, cy = width / 2.0, height / 2.0
     min_dim = float(min(width, height))
+    r_max = min_dim * 0.45
     arcs, multipliers = _make_multiplier_world(rng, width, height)
     balls = [_multiplier_ball(rng, width, height, min_dim) for _ in range(8)]
     gravity = min_dim * 1.6
     split_budget = {"x2": 1, "x3": 2, "x4": 3}
     dt = 1.0 / max(1, fps)
+    substeps = 2
     spawn_timer = 0.0
 
     for frame_index in range(frames):
         seconds = frame_index * dt
         for arc in arcs:
             arc["start"] = (arc["start"] + arc["speed"] * dt) % 360.0
-        for chip in multipliers:
-            chip["angle"] = (chip["angle"] + chip["speed"] * dt) % 360.0
-            _place_multiplier(chip, cx, cy)
 
         spawn_timer -= dt
         if spawn_timer <= 0.0 and len(balls) < 60:
@@ -591,59 +679,67 @@ def _simulate_multiplier(width, height, frames, fps, rng):
             spawn_timer = 0.22
 
         new_balls = []
-        for ball in list(balls):
-            ball["vy"] += gravity * dt
-            ball["x"] += ball["vx"] * dt
-            ball["y"] += ball["vy"] * dt
-            dx, dy = ball["x"] - cx, ball["y"] - cy
-            distance = math.hypot(dx, dy)
-            if distance > 0.0:
-                angle = math.degrees(math.atan2(dy, dx)) % 360.0
-                for arc in arcs:
-                    if not _angle_in_arc(angle, arc["start"], arc["span"]):
+        step = dt / substeps
+        for _ in range(substeps):
+            for ball in list(balls):
+                ball["vy"] += gravity * step
+                ball["x"] += ball["vx"] * step
+                ball["y"] += ball["vy"] * step
+                dx, dy = ball["x"] - cx, ball["y"] - cy
+                distance = math.hypot(dx, dy)
+                if distance > 0.0:
+                    angle = math.degrees(math.atan2(dy, dx)) % 360.0
+                    for arc in arcs:
+                        if not _angle_in_arc(angle, arc["start"], arc["span"]):
+                            continue
+                        if abs(distance - arc["radius"]) > ball["r"] + 1.0:
+                            continue
+                        nx, ny = dx / distance, dy / distance
+                        inside_arc = distance < arc["radius"]
+                        shell = arc["radius"] - ball["r"] if inside_arc else arc["radius"] + ball["r"]
+                        ball["x"] = cx + nx * shell
+                        ball["y"] = cy + ny * shell
+                        radial = ball["vx"] * nx + ball["vy"] * ny
+                        if radial:
+                            ball["vx"] -= 1.55 * radial * nx
+                            ball["vy"] -= 1.55 * radial * ny
+                        break
+                _reflect_inside_arena(ball, cx, cy, r_max)
+            # chips split balls only after every ball was moved and clamped
+            for ball in list(balls):
+                for chip in multipliers:
+                    reach = chip["radius"] + ball["r"]
+                    if math.hypot(ball["x"] - chip["x"], ball["y"] - chip["y"]) > reach:
                         continue
-                    if abs(distance - arc["radius"]) > ball["r"] + 1.0:
+                    if seconds - ball["last_split"] < 0.6:
                         continue
-                    nx, ny = dx / distance, dy / distance
-                    if distance < arc["radius"]:
-                        ball["x"] = cx + nx * (arc["radius"] - ball["r"])
-                    else:
-                        ball["x"] = cx + nx * (arc["radius"] + ball["r"])
-                    ball["y"] = cy + ny * (arc["radius"] - ball["r"] if distance < arc["radius"]
-                                           else arc["radius"] + ball["r"])
-                    radial = ball["vx"] * nx + ball["vy"] * ny
-                    if radial:
-                        ball["vx"] -= 1.55 * radial * nx
-                        ball["vy"] -= 1.55 * radial * ny
-                    break
-            for chip in multipliers:
-                reach = chip["radius"] + ball["r"]
-                if math.hypot(ball["x"] - chip["x"], ball["y"] - chip["y"]) > reach:
-                    continue
-                if seconds - ball["last_split"] < 0.6:
-                    continue
-                budget = max(0, 60 - len(balls) - len(new_balls))
-                extra = min(split_budget.get(chip["label"], 1), budget)
-                speed = max(1.0, math.hypot(ball["vx"], ball["vy"])) * 1.05
-                direction = math.atan2(ball["vy"], ball["vx"])
-                if extra:
-                    base = ball["r"] * 0.85
-                    for step in range(extra):
-                        spread = math.radians(28.0 * (step + 1) * (1 if step % 2 == 0 else -1))
-                        new_balls.append({
+                    budget = max(0, 60 - len(balls) - len(new_balls))
+                    extra = min(split_budget.get(chip["label"], 1), budget)
+                    speed = max(1.0, math.hypot(ball["vx"], ball["vy"])) * 1.05
+                    direction = math.atan2(ball["vy"], ball["vx"])
+                    base = max(2.0, ball["r"] * 0.85)
+                    for index in range(extra):
+                        spread = math.radians(28.0 * (index + 1) * (1 if index % 2 == 0 else -1))
+                        child = {
                             "x": ball["x"], "y": ball["y"],
                             "vx": math.cos(direction + spread) * speed,
                             "vy": math.sin(direction + spread) * speed,
-                            "r": max(2.0, base),
+                            "r": base,
                             "color": NEON[int(rng.integers(0, len(NEON)))],
                             "last_split": seconds,
-                        })
-                ball["last_split"] = seconds
-                ball["vx"] -= ball["vx"] * 0.5
-                ball["vy"] = -abs(ball["vy"]) * 0.35 - min_dim * 0.05
-            if ball["y"] - ball["r"] > height or ball["x"] < -width or ball["x"] > 2 * width:
-                ball.update(_multiplier_ball(rng, width, height, min_dim))
-                ball["last_split"] = seconds - 2.0
+                        }
+                        _reflect_inside_arena(child, cx, cy, r_max)
+                        new_balls.append(child)
+                    ball["last_split"] = seconds
+                    ball["vx"] -= ball["vx"] * 0.5
+                    ball["vy"] = -abs(ball["vy"]) * 0.35 - min_dim * 0.05
+            # safety net for non-finite coordinates only: the boundary keeps the rest in
+            for ball in balls:
+                if not (math.isfinite(ball["x"]) and math.isfinite(ball["y"])):
+                    ball.update(_multiplier_ball(rng, width, height, min_dim))
+                    ball["last_split"] = seconds - 2.0
+                else:
+                    _reflect_inside_arena(ball, cx, cy, r_max)
         balls.extend(new_balls)
         yield {"kind": "multiplier", "arcs": [dict(arc) for arc in arcs],
                "multipliers": [dict(chip) for chip in multipliers],
@@ -651,11 +747,110 @@ def _simulate_multiplier(width, height, frames, fps, rng):
                "ball_r": max(2.0, min_dim * 0.012)}
 
 
+@lru_cache(maxsize=16)
+def _glass_layer(width, height):
+    """Right half of the arena: frosted vertical gradient plus a lit centre edge."""
+    cx, cy = width / 2.0, height / 2.0
+    r_max = min(width, height) * 0.45
+    dx = np.arange(width, dtype=np.float32)[None, :] - cx
+    dy = np.arange(height, dtype=np.float32)[:, None] - cy
+    inside = dx * dx + dy * dy <= r_max * r_max
+    mask = inside & (dx >= 0.0)
+    t = np.clip((dy + r_max) / (2.0 * max(1.0, r_max)), 0.0, 1.0)
+    top = np.array((255.0, 70.0, 225.0), dtype=np.float32)    # pink-violet
+    bottom = np.array((185.0, 255.0, 95.0), dtype=np.float32)  # lime-yellow
+    color = top + (bottom - top) * t[..., None]
+    alpha = 0.25 + 0.07 * t
+    edge = inside & (np.abs(dx) <= max(1.0, min(width, height) * 0.002))
+    color = np.where(edge[..., None], np.array((235.0, 240.0, 255.0), np.float32), color)
+    alpha = np.where(edge, 0.34, alpha)
+    active = (mask | edge)[..., None].astype(np.float32)
+    return active, color.astype(np.float32), alpha[..., None].astype(np.float32)
+
+
+def _apply_glass(frame):
+    height, width = frame.shape[:2]
+    cx, cy = width / 2.0, height / 2.0
+    radius = min(width, height) * 0.45
+    x0, x1 = max(0, int(cx)), min(width, int(cx + radius) + 1)
+    y0, y1 = max(0, int(cy - radius)), min(height, int(cy + radius) + 1)
+    active, color, alpha = _glass_layer(width, height)
+    active = active[y0:y1, x0:x1]
+    color = color[y0:y1, x0:x1]
+    mix = active * alpha[y0:y1, x0:x1]
+    base = frame[y0:y1, x0:x1].astype(np.float32)
+    frame[y0:y1, x0:x1] = np.clip(base * (1.0 - mix) + color * mix,
+                                  0, 255).astype(np.uint8)
+    return frame
+
+
+def _arena_segments(segments=96):
+    step = 360.0 / segments
+    for index in range(segments):
+        position = index / float(max(1, segments - 1))
+        yield index * step, index * step + step + 0.8, \
+            _gradient(((170, 120, 255), (255, 64, 220)), position)
+
+
+def _draw_arena_cv2(frame, cx, cy, radius, thickness):
+    center = (int(round(cx)), int(round(cy)))
+    for start, end, color in _arena_segments():
+        cv2.ellipse(frame, center, (radius, radius), 0, start, end,
+                    _shade(color, 0.35), thickness * 3, cv2.LINE_AA)
+    for start, end, color in _arena_segments():
+        cv2.ellipse(frame, center, (radius, radius), 0, start, end,
+                    _shade(color, 0.95), thickness, cv2.LINE_AA)
+
+
+def _draw_arena_pil(draw, cx, cy, radius, thickness):
+    box = (cx - radius, cy - radius, cx + radius, cy + radius)
+    for start, end, color in _arena_segments():
+        draw.arc(box, start, end, fill=_shade(color, 0.35), width=thickness * 3)
+    for start, end, color in _arena_segments():
+        draw.arc(box, start, end, fill=_shade(color, 0.95), width=thickness)
+
+
+def _draw_glossy_ball_cv2(frame, ball):
+    radius = max(1, int(round(ball["r"])))
+    spot = (int(round(ball["x"])), int(round(ball["y"])))
+    base = ball["color"]
+    cv2.circle(frame, spot, int(round(ball["r"] * 1.9)), _shade(base, 0.18),
+               -1, cv2.LINE_AA)
+    cv2.circle(frame, spot, radius, _shade(base, 0.92), -1, cv2.LINE_AA)
+    cv2.circle(frame, spot, radius, _shade(base, 1.35), max(1, radius // 6),
+               cv2.LINE_AA)
+    highlight = (int(round(ball["x"] - ball["r"] * 0.32)),
+                 int(round(ball["y"] - ball["r"] * 0.34)))
+    cv2.circle(frame, highlight, max(1, int(round(ball["r"] * 0.34))),
+               _shade(base, 1.7), -1, cv2.LINE_AA)
+
+
+def _draw_glossy_ball_pil(draw, ball):
+    radius = max(1.0, ball["r"])
+    base = ball["color"]
+    draw.ellipse((ball["x"] - radius * 1.9, ball["y"] - radius * 1.9,
+                  ball["x"] + radius * 1.9, ball["y"] + radius * 1.9),
+                 fill=_shade(base, 0.18))
+    draw.ellipse((ball["x"] - radius, ball["y"] - radius,
+                  ball["x"] + radius, ball["y"] + radius),
+                 fill=_shade(base, 0.92),
+                 outline=_shade(base, 1.35), width=max(1, int(radius // 6)))
+    highlight = max(1.0, radius * 0.34)
+    draw.ellipse((ball["x"] - radius * 0.32 - highlight,
+                  ball["y"] - radius * 0.34 - highlight,
+                  ball["x"] - radius * 0.32 + highlight,
+                  ball["y"] - radius * 0.34 + highlight),
+                 fill=_shade(base, 1.7))
+
+
 def _draw_multiplier_cv2(width, height, cx, cy, state):
     frame = np.empty((height, width, 3), dtype=np.uint8)
     frame[:] = BG
-    thickness = max(1, int(min(width, height) * 0.008))
+    frame = _apply_glass(frame)
+    thickness = max(1, int(min(width, height) * 0.011))
+    arena = _max_radius(width, height)
     center = (int(round(cx)), int(round(cy)))
+    _draw_arena_cv2(frame, cx, cy, arena, thickness)
     for arc in state["arcs"]:
         radius = max(2, int(round(arc["radius"])))
         cv2.ellipse(frame, center, (radius, radius), 0, arc["start"],
@@ -666,26 +861,26 @@ def _draw_multiplier_cv2(width, height, cx, cy, state):
                     thickness, cv2.LINE_AA)
     for chip in state["multipliers"]:
         spot = (int(round(chip["x"])), int(round(chip["y"])))
-        cv2.circle(frame, spot, max(2, int(round(chip["radius"]))),
-                   _shade(chip["color"], 0.20), -1, cv2.LINE_AA)
-        cv2.circle(frame, spot, max(2, int(round(chip["radius"]))),
-                   _shade(chip["color"], 0.95), 2, cv2.LINE_AA)
+        radius = max(2, int(round(chip["radius"])))
+        cv2.circle(frame, spot, radius, _shade(chip["color"], 0.22), -1, cv2.LINE_AA)
+        cv2.circle(frame, spot, radius, _shade(chip["color"], 0.95), 2, cv2.LINE_AA)
     for ball in state["balls"]:
-        radius = max(1, int(round(ball["r"])))
-        spot = (int(round(ball["x"])), int(round(ball["y"])))
-        cv2.circle(frame, spot, int(round(ball["r"] * 2.0)),
-                   _shade(ball["color"], 0.22), -1, cv2.LINE_AA)
-        cv2.circle(frame, spot, radius, _shade(ball["color"], 1.25), -1, cv2.LINE_AA)
+        _draw_glossy_ball_cv2(frame, ball)
     for chip in state["multipliers"]:
         _draw_text(frame, chip["label"], (chip["x"], chip["y"]),
-                   int(chip["radius"] * 1.1), (255, 255, 255), 0.95)
+                   int(chip["radius"] * 1.25), (255, 255, 255), 0.95)
     return frame
 
 
 def _draw_multiplier_pil(width, height, cx, cy, state):
-    image = Image.new("RGB", (width, height), BG)
+    frame = np.empty((height, width, 3), dtype=np.uint8)
+    frame[:] = BG
+    frame = _apply_glass(frame)
+    image = Image.fromarray(frame)
     draw = ImageDraw.Draw(image)
-    thickness = max(1, int(min(width, height) * 0.008))
+    thickness = max(1, int(min(width, height) * 0.011))
+    arena = _max_radius(width, height)
+    _draw_arena_pil(draw, cx, cy, arena, thickness)
     for arc in state["arcs"]:
         radius = max(2, int(round(arc["radius"])))
         box = (cx - radius, cy - radius, cx + radius, cy + radius)
@@ -697,20 +892,14 @@ def _draw_multiplier_pil(width, height, cx, cy, state):
         radius = max(2.0, chip["radius"])
         draw.ellipse((chip["x"] - radius, chip["y"] - radius,
                       chip["x"] + radius, chip["y"] + radius),
-                     fill=_shade(chip["color"], 0.20),
+                     fill=_shade(chip["color"], 0.22),
                      outline=_shade(chip["color"], 0.95), width=2)
     for ball in state["balls"]:
-        radius = max(1.0, ball["r"])
-        draw.ellipse((ball["x"] - radius * 2.0, ball["y"] - radius * 2.0,
-                      ball["x"] + radius * 2.0, ball["y"] + radius * 2.0),
-                     fill=_shade(ball["color"], 0.22))
-        draw.ellipse((ball["x"] - radius, ball["y"] - radius,
-                      ball["x"] + radius, ball["y"] + radius),
-                     fill=_shade(ball["color"], 1.25))
-    frame = np.asarray(image)
+        _draw_glossy_ball_pil(draw, ball)
+    frame = np.array(image)
     for chip in state["multipliers"]:
         frame = _draw_text(frame, chip["label"], (chip["x"], chip["y"]),
-                           int(chip["radius"] * 1.1), (255, 255, 255), 0.95)
+                           int(chip["radius"] * 1.25), (255, 255, 255), 0.95)
     return frame
 
 
@@ -772,7 +961,7 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
                 ball["vx"] *= 0.995
                 ball["vy"] *= 0.995
         trail.append((ball["x"], ball["y"]))
-        del trail[:-10]
+        del trail[:-(22 if kind == "tunnel" else 12)]
         particles = _decay_particles(particles, gravity, dt)
         yield {"kind": kind, "rings": list(rings), "ball": dict(ball),
                "trail": list(trail), "particles": list(particles), "ball_r": ball_r}
@@ -787,7 +976,8 @@ def _render_frame(state, width, height):
     if state["kind"] in ("rings", "tunnel"):
         return _draw_rings_scene(width, height, cx, cy, state["rings"], state["ball"],
                                  state["trail"], state["particles"], state["ball_r"],
-                                 0.45 if state["kind"] == "tunnel" else 1.0)
+                                 0.45 if state["kind"] == "tunnel" else 1.0,
+                                 teardrop=state["kind"] == "tunnel")
     if state["kind"] == "countdown":
         return _draw_countdown_scene(width, height, cx, cy, state)
     return _draw_multiplier_scene(width, height, cx, cy, state)
