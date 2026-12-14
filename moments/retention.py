@@ -142,7 +142,7 @@ def _make_rings(rng, min_dim):
 
 
 def _make_tunnel(rng, min_dim):
-    """26–28 dense thin rings from 0.24 R_max to R_max with 28° slits."""
+    """26–28 dense thin rings from 0.24 R_max to R_max with 42° slits."""
     count = int(rng.integers(26, 29))
     r_max = min_dim * 0.45
     inner = r_max * 0.24
@@ -159,7 +159,7 @@ def _make_tunnel(rng, min_dim):
         rings.append({
             "radius": inner + step * index,
             "gap_base": (gap_base + spiral * index) % 360.0,
-            "gap_width": 28.0,
+            "gap_width": 42.0,
             "speed": speed,
             "color": _gradient(TUNNEL_STOPS, position),
             "gap_center": 0.0,
@@ -1512,7 +1512,7 @@ def _draw_multiplier_scene(width, height, cx, cy, state):
 # --- simulation (rings / tunnel) -------------------------------------------
 
 def _tunnel_base_speed(min_dim):
-    return min_dim * 0.45 * 0.85
+    return min_dim * 0.45 * 1.1
 
 
 def _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim):
@@ -1528,13 +1528,19 @@ def _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim):
     ball["vy"] = math.sin(angle) * speed
 
 
-def _normalize_ball_speed(ball, speed):
-    norm = math.hypot(ball["vx"], ball["vy"])
-    if norm <= 1e-9:
-        ball["vx"], ball["vy"] = speed, 0.0
-        return
-    ball["vx"] *= speed / norm
-    ball["vy"] *= speed / norm
+def _steer_tunnel_ball(ball, ring, cx, cy, step):
+    """After 2.5 s without a breakthrough, gently lean toward the slit."""
+    gap = math.radians(ring["gap_center"])
+    target_x = cx + math.cos(gap) * ring["radius"]
+    target_y = cy + math.sin(gap) * ring["radius"]
+    target = math.atan2(target_y - ball["y"], target_x - ball["x"])
+    heading = math.atan2(ball["vy"], ball["vx"])
+    delta = (target - heading + math.pi) % (2.0 * math.pi) - math.pi
+    max_turn = math.radians(120.0) * step
+    turn = max(-max_turn, min(max_turn, delta))
+    cos_turn, sin_turn = math.cos(turn), math.sin(turn)
+    ball["vx"], ball["vy"] = (ball["vx"] * cos_turn - ball["vy"] * sin_turn,
+                              ball["vx"] * sin_turn + ball["vy"] * cos_turn)
 
 
 def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
@@ -1543,7 +1549,7 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
     min_dim = float(min(width, height))
     ball_r = max(3.0, min_dim * 0.018)
     tunnel = kind == "tunnel"
-    gravity = 0.0 if tunnel else min_dim * 0.9
+    gravity = min_dim * 0.9
     debris_gravity = min_dim * 0.9
     base_speed = _tunnel_base_speed(min_dim) if tunnel else 0.0
     rings = make_rings(rng, min_dim)
@@ -1552,6 +1558,7 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
     _reset_ball(ball, rng, cx, cy, min_dim)
     if tunnel:                   # the tunnel starts from its very centre
         _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim)
+    since_break = 0.0            # anti-stick timer for the tunnel
     trail = []
     particles = []
     dt = 1.0 / max(1, fps)
@@ -1562,9 +1569,12 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
         _advance_rings(rings, seconds)
         for _ in range(substeps):
             step = dt / substeps
+            since_break += step
             ball["vy"] += gravity * step
             ball["x"] += ball["vx"] * step
             ball["y"] += ball["vy"] * step
+            if tunnel and rings and since_break >= 2.5:
+                _steer_tunnel_ball(ball, rings[0], cx, cy, step)
             if not rings:
                 continue
             dx, dy = ball["x"] - cx, ball["y"] - cy
@@ -1580,17 +1590,19 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
                     spin_dir *= -1.0
                     if rings:
                         _reverse_ring_spin(rings, seconds)
-                    # constant speed, but the exit direction jumps by up to ±25°
+                    # a fresh 1.1 R_max baseline, with an exit kick of up to ±25°
                     direction = math.atan2(ball["vy"], ball["vx"]) + \
                         math.radians(float(rng.uniform(-25.0, 25.0)))
                     ball["vx"] = math.cos(direction) * base_speed
                     ball["vy"] = math.sin(direction) * base_speed
+                    since_break = 0.0
                 if not rings:
                     rings = make_rings(rng, min_dim)
                     # a new batch starts from the centre, not from the escape point
                     if tunnel:
                         spin_dir = 1.0 if rings[0]["speed"] >= 0.0 else -1.0
                         _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim)
+                        since_break = 0.0
                     else:
                         _reset_ball(ball, rng, cx, cy, min_dim)
                         ball["x"], ball["y"] = cx, cy
@@ -1600,18 +1612,10 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
                 ball["y"] = cy + ny * limit
                 normal_speed = ball["vx"] * nx + ball["vy"] * ny
                 if normal_speed > 0.0:
+                    # honest elastic reflection: no sticking, damping or speed tie
                     ball["vx"] -= 2.0 * normal_speed * nx
                     ball["vy"] -= 2.0 * normal_speed * ny
-                if tunnel:
-                    # keep the calmer reference speed and gently lean toward the slit
-                    delta = ((rings[0]["gap_center"] - angle + 180.0) % 360.0) - 180.0
-                    turn = math.radians(max(-35.0, min(35.0, delta * 0.55)))
-                    cos_turn, sin_turn = math.cos(turn), math.sin(turn)
-                    ball["vx"], ball["vy"] = (
-                        ball["vx"] * cos_turn - ball["vy"] * sin_turn,
-                        ball["vx"] * sin_turn + ball["vy"] * cos_turn)
-                    _normalize_ball_speed(ball, base_speed)
-                else:
+                if not tunnel:
                     ball["vx"] *= 0.995
                     ball["vy"] *= 0.995
         trail.append((ball["x"], ball["y"]))

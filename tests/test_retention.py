@@ -462,16 +462,15 @@ class RetentionStyleTests(unittest.TestCase):
                                   ball["y"] - height / 2.0)
             self.assertLessEqual(distance, arena + 1e-6)
 
-    def test_tunnel_has_narrow_spiral_rings_and_gets_eaten(self):
+    def test_tunnel_has_42_degree_spiral_rings_and_gets_eaten(self):
         from moments import retention as retention_module
         rng = np.random.default_rng(7)
         rings = retention_module._make_tunnel(rng, 640.0)
         self.assertGreaterEqual(len(rings), 26)
         self.assertLessEqual(len(rings), 28)
         for ring in rings:
-            self.assertGreaterEqual(ring["gap_width"], 26.0)
-            self.assertLessEqual(ring["gap_width"], 30.0,
-                                 "щель должна быть узкой, а не широким сектором")
+            self.assertAlmostEqual(ring["gap_width"], 42.0,
+                                   msg="вырез кольца должен быть 42°")
         radii = [ring["radius"] for ring in rings]
         self.assertEqual(radii, sorted(radii))
         self.assertAlmostEqual(radii[0], 640.0 * 0.45 * 0.24, delta=1.0)
@@ -506,12 +505,13 @@ class RetentionStyleTests(unittest.TestCase):
                                     "после пробития кольца вращение должно "
                                     "разворачиваться")
         base_speed = retention_module._tunnel_base_speed(360.0)
-        for state in states:
-            ball = state["ball"]
-            self.assertAlmostEqual(math.hypot(ball["vx"], ball["vy"]),
-                                   base_speed, delta=1e-4,
-                                   msg="скорость шарика должна оставаться "
-                                       "постоянной после отскоков")
+        self.assertAlmostEqual(base_speed, 360.0 * 0.45 * 1.1, delta=1e-9)
+        launched = {"x": 0.0, "y": 0.0, "vx": 0.0, "vy": 0.0}
+        retention_module._launch_tunnel_ball(
+            launched, np.random.default_rng(1), 180.0, 320.0, rings, 360.0)
+        self.assertAlmostEqual(math.hypot(launched["vx"], launched["vy"]),
+                               base_speed, delta=1e-9,
+                               msg="стартовая скорость должна быть 1.1 R_max/с")
         travelled = max(math.hypot(state["ball"]["x"] - 180,
                                    state["ball"]["y"] - 320)
                         for state in states)
