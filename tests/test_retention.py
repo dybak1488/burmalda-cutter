@@ -256,6 +256,55 @@ class RetentionStyleTests(unittest.TestCase):
                 self.assertGreater(os.path.getsize(path), 1024)
                 self.assertEqual(app.probe_video_size(path), (180, 320))
 
+    def test_multiplier_glass_is_a_stained_glass_sheet(self):
+        from moments import retention as retention_module
+        _arcs, _chips, glass = retention_module._make_multiplier_world(
+            np.random.default_rng(3), 360, 640)
+        self.assertGreaterEqual(len(glass), 25)
+        self.assertLessEqual(len(glass), 35)
+        for fragment in glass:
+            self.assertEqual(fragment["state"], "intact")
+            self.assertEqual(fragment["cracks"], [])
+            self.assertGreaterEqual(fragment["alpha"], 0.24)
+            self.assertLessEqual(fragment["alpha"], 0.32)
+            self.assertGreater(fragment["area"], 0.0)
+            for x, _y in fragment["points"]:
+                self.assertGreaterEqual(x, 180.0 - 1e-6)   # only the right half
+
+    def test_multiplier_glass_cracks_then_falls(self):
+        from moments import retention as retention_module
+        rng = np.random.default_rng(1)
+        _arcs, _chips, glass = retention_module._make_multiplier_world(rng, 360, 640)
+        fragment = glass[0]
+        ball = {"vx": 30.0, "vy": 120.0,
+                "x": fragment["origin"][0], "y": fragment["origin"][1]}
+        self.assertEqual(retention_module._hit_glass_fragment(fragment, ball, rng, 640.0, 1.0),
+                         "cracked")
+        self.assertTrue(fragment["cracks"])
+        self.assertEqual(retention_module._hit_glass_fragment(fragment, ball, rng, 640.0, 2.0),
+                         "falling")
+        self.assertGreater(fragment["vy"], 0.0)
+        self.assertNotEqual(fragment["spin"], 0.0)
+        self.assertEqual(retention_module._hit_glass_fragment(fragment, ball, rng, 640.0, 3.0),
+                         None)
+
+    def test_multiplier_glass_restores_after_breaking(self):
+        from moments import retention as retention_module
+        states = list(retention_module._simulate_multiplier(
+            540, 360, 400, 30, np.random.default_rng(9)))
+        ratios = [retention_module._glass_broken_ratio(state["glass"]) for state in states]
+        first_broken = next(index for index, ratio in enumerate(ratios) if ratio > 0.8)
+        first_reset = next(index for index, state in enumerate(states)
+                           if state["glass_fade"] < 0.5)
+        self.assertGreaterEqual(first_reset, first_broken + 50)   # ~2 seconds pause
+        self.assertLessEqual(first_reset, first_broken + 70)
+        reset_state = states[first_reset]
+        self.assertGreaterEqual(len(reset_state["glass"]), 25)
+        self.assertLessEqual(len(reset_state["glass"]), 35)
+        self.assertTrue(any(all(fragment["state"] == "intact"
+                                for fragment in state["glass"])
+                            for state in states[first_broken:first_reset + 5]))
+
     def test_multiplier_balls_never_escape_the_arena(self):
         from moments import retention as retention_module
         width, height = 180, 320

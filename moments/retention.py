@@ -6,7 +6,8 @@ Four styles share one renderer API:
 ``tunnel``      — the ball eats 26–30 dense concentric rings from the inside out;
 ``countdown``   — one big arena ring and a bouncy counter that decrements on every hit;
 ``multiplier``  — balls trapped in a closed arena bounce off 7–8 arcs and split on
-                  x2/x3/x4 chips; the right half of the arena is frosted glass.
+                  x2/x3/x4 chips; a stained-glass sheet covers the right half and
+                  cracks, then falls away shard by shard under ball impacts.
 
 Every style fills the whole panel: the outer radius is 90% of the shortest side
 (``R_max = 0.45 * min(width, height)``), and the background is pure black.
@@ -578,6 +579,146 @@ def _place_multiplier(chip, cx, cy):
     return chip
 
 
+GLASS_TOP = (255, 70, 225)       # pink-violet at the top of the sheet
+GLASS_BOTTOM = (185, 255, 95)    # lime-yellow at the bottom
+
+
+def _glass_color_at(y, cy, r_max):
+    position = (y - (cy - r_max)) / (2.0 * max(1.0, r_max))
+    return _lerp_color(GLASS_TOP, GLASS_BOTTOM, min(1.0, max(0.0, position)))
+
+
+def _make_glass(rng, width, height):
+    """Right half of the arena as a stained-glass sheet of 28–35 shards."""
+    cx, cy = width / 2.0, height / 2.0
+    r_max = min(width, height) * 0.45
+    rings = int(rng.integers(4, 6))            # 4 or 5 radial bands
+    sectors = int(rng.integers(7, 9))          # 7 or 8 sectors over 180 degrees
+    if rings * sectors > 35:
+        sectors = 7
+    # Shared jittered nodes: neighbouring shards stay gap-free, like cracked glass.
+    nodes = [[(cx, cy) for _ in range(sectors + 1)]]
+    for ring in range(1, rings + 1):
+        row = []
+        base_radius = r_max * ring / rings
+        for sector in range(sectors + 1):
+            angle = math.radians(-90.0 + 180.0 * sector / sectors)
+            radius = base_radius
+            if ring < rings:                   # the outer rim stays exactly at R_max
+                radius = base_radius * (1.0 + float(rng.uniform(-0.03, 0.03)))
+            if 0 < sector < sectors:
+                angle += math.radians(float(rng.uniform(-2.0, 2.0)))
+            row.append((cx + math.cos(angle) * radius,
+                        cy + math.sin(angle) * radius))
+        nodes.append(row)
+    glass = []
+    for band in range(rings):
+        for sector in range(sectors):
+            if band == 0:                      # innermost fan is a triangle at the centre
+                polygon = [nodes[0][0], nodes[1][sector + 1], nodes[1][sector]]
+            else:
+                polygon = [nodes[band][sector], nodes[band][sector + 1],
+                           nodes[band + 1][sector + 1], nodes[band + 1][sector]]
+            origin_x = sum(point[0] for point in polygon) / len(polygon)
+            origin_y = sum(point[1] for point in polygon) / len(polygon)
+            local = [(point[0] - origin_x, point[1] - origin_y) for point in polygon]
+            area = 0.0
+            for index in range(len(local)):
+                x1, y1 = local[index]
+                x2, y2 = local[(index + 1) % len(local)]
+                area += x1 * y2 - x2 * y1
+            glass.append({
+                "origin": (origin_x, origin_y),
+                "points": polygon,
+                "local": local,
+                "hit_r": max(math.hypot(px, py) for px, py in local) + 2.0,
+                "area": abs(area) * 0.5,
+                "fill": _glass_color_at(origin_y, cy, r_max),
+                "alpha": float(rng.uniform(0.25, 0.31)),
+                "state": "intact",
+                "cracks": [],
+                "last_hit": -10.0,
+                "x": origin_x, "y": origin_y,
+                "vx": 0.0, "vy": 0.0,
+                "angle": 0.0, "spin": 0.0, "fade": 1.0,
+            })
+    return glass
+
+
+def _make_cracks(rng, local):
+    """2–4 jagged web lines from the impact centre to the shard edges."""
+    scale = max(2.0, max(math.hypot(px, py) for px, py in local))
+    cracks = []
+    for _ in range(int(rng.integers(2, 5))):
+        target = local[int(rng.integers(0, len(local)))]
+        steps = int(rng.integers(2, 4))
+        line = [(0.0, 0.0)]
+        for step in range(1, steps + 1):
+            amount = step / float(steps)
+            line.append((target[0] * amount + float(rng.uniform(-0.12, 0.12)) * scale,
+                         target[1] * amount + float(rng.uniform(-0.12, 0.12)) * scale))
+        cracks.append(line)
+    return cracks
+
+
+def _point_in_polygon(x, y, points):
+    inside = False
+    count = len(points)
+    for index in range(count):
+        x1, y1 = points[index]
+        x2, y2 = points[(index + 1) % count]
+        if (y1 > y) != (y2 > y):
+            cross_x = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+            if x < cross_x:
+                inside = not inside
+    return inside
+
+
+def _hit_glass_fragment(fragment, ball, rng, min_dim, seconds):
+    """First hit cracks a shard, the second hit detaches it."""
+    if fragment["state"] == "intact":
+        fragment["state"] = "cracked"
+        fragment["cracks"] = _make_cracks(rng, fragment["local"])
+        fragment["last_hit"] = seconds
+        return "cracked"
+    if fragment["state"] == "cracked":
+        fragment["state"] = "falling"
+        fragment["last_hit"] = seconds
+        fragment["x"], fragment["y"] = fragment["origin"]
+        fragment["vx"] = ball["vx"] * 0.18 + float(rng.uniform(-0.04, 0.04)) * min_dim
+        fragment["vy"] = max(min_dim * 0.08,
+                             abs(ball["vy"]) * 0.25 + float(rng.uniform(0.02, 0.10)) * min_dim)
+        fragment["spin"] = float(rng.uniform(-110.0, 110.0))
+        fragment["angle"] = 0.0
+        fragment["fade"] = 1.0
+        return "falling"
+    return None
+
+
+def _glass_broken_ratio(glass):
+    """Share of the sheet area that has already detached (inner shards are small)."""
+    if not glass:
+        return 0.0
+    total = sum(fragment["area"] for fragment in glass)
+    if total <= 0.0:
+        return 0.0
+    broken = sum(fragment["area"] for fragment in glass
+                 if fragment["state"] in ("falling", "gone"))
+    return broken / total
+
+
+def _copy_glass(glass):
+    copied = []
+    for fragment in glass:
+        item = dict(fragment)
+        item["origin"] = tuple(fragment["origin"])
+        item["points"] = list(fragment["points"])
+        item["local"] = list(fragment["local"])
+        item["cracks"] = [list(line) for line in fragment["cracks"]]
+        copied.append(item)
+    return copied
+
+
 def _make_multiplier_world(rng, width, height):
     cx, cy = width / 2.0, height / 2.0
     min_dim = float(min(width, height))
@@ -610,7 +751,8 @@ def _make_multiplier_world(rng, width, height):
             "color": NEON[(index + 1) % len(NEON)],
         }
         multipliers.append(_place_multiplier(chip, cx, cy))
-    return arcs, multipliers
+    glass = _make_glass(rng, width, height)
+    return arcs, multipliers, glass
 
 
 def _multiplier_ball(rng, width, height, min_dim, inside=False):
@@ -632,6 +774,7 @@ def _multiplier_ball(rng, width, height, min_dim, inside=False):
         "r": float(radius),
         "color": NEON[int(rng.integers(0, len(NEON)))],
         "last_split": -10.0,
+        "age": 0.0,
     }
 
 
@@ -660,8 +803,11 @@ def _simulate_multiplier(width, height, frames, fps, rng):
     cx, cy = width / 2.0, height / 2.0
     min_dim = float(min(width, height))
     r_max = min_dim * 0.45
-    arcs, multipliers = _make_multiplier_world(rng, width, height)
+    arcs, multipliers, glass = _make_multiplier_world(rng, width, height)
     balls = [_multiplier_ball(rng, width, height, min_dim) for _ in range(8)]
+    glass_particles = []
+    glass_fade = 1.0
+    reset_timer = None
     gravity = min_dim * 1.6
     split_budget = {"x2": 1, "x3": 2, "x4": 3}
     dt = 1.0 / max(1, fps)
@@ -673,10 +819,26 @@ def _simulate_multiplier(width, height, frames, fps, rng):
         for arc in arcs:
             arc["start"] = (arc["start"] + arc["speed"] * dt) % 360.0
 
+        for fragment in glass:                 # detached shards fall and fade out
+            if fragment["state"] != "falling":
+                continue
+            fragment["vy"] += gravity * 0.55 * dt
+            fragment["x"] += fragment["vx"] * dt
+            fragment["y"] += fragment["vy"] * dt
+            fragment["angle"] += fragment["spin"] * dt
+            fragment["fade"] = max(0.12, fragment["fade"] - dt * 0.20)
+            if fragment["y"] - fragment["hit_r"] > height:
+                fragment["state"] = "gone"
+
         spawn_timer -= dt
         if spawn_timer <= 0.0 and len(balls) < 60:
             balls.append(_multiplier_ball(rng, width, height, min_dim))
             spawn_timer = 0.22
+        for ball in balls:                     # recycle settled balls from the top
+            ball["age"] = float(ball.get("age", 0.0)) + dt
+            if ball["age"] > 7.5:
+                ball.update(_multiplier_ball(rng, width, height, min_dim))
+                ball["last_split"] = seconds - 2.0
 
         new_balls = []
         step = dt / substeps
@@ -727,12 +889,39 @@ def _simulate_multiplier(width, height, frames, fps, rng):
                             "r": base,
                             "color": NEON[int(rng.integers(0, len(NEON)))],
                             "last_split": seconds,
+                            "age": 0.0,
                         }
                         _reflect_inside_arena(child, cx, cy, r_max)
                         new_balls.append(child)
                     ball["last_split"] = seconds
                     ball["vx"] -= ball["vx"] * 0.5
                     ball["vy"] = -abs(ball["vy"]) * 0.35 - min_dim * 0.05
+            # shatter glass: a first hit cracks a shard, a second detaches it
+            for fragment in glass:
+                if fragment["state"] not in ("intact", "cracked"):
+                    continue
+                if seconds - fragment["last_hit"] < 0.35:
+                    continue
+                origin_x, origin_y = fragment["origin"]
+                for ball in balls:
+                    dx = ball["x"] - origin_x
+                    dy = ball["y"] - origin_y
+                    reach = fragment["hit_r"] + ball["r"]
+                    if dx * dx + dy * dy > reach * reach:
+                        continue
+                    if not _point_in_polygon(ball["x"], ball["y"], fragment["points"]):
+                        continue
+                    if _hit_glass_fragment(fragment, ball, rng, min_dim, seconds):
+                        distance = max(1e-6, math.hypot(dx, dy))
+                        nx, ny = dx / distance, dy / distance
+                        along = ball["vx"] * nx + ball["vy"] * ny
+                        if along < 0.0:
+                            ball["vx"] -= 1.35 * along * nx
+                            ball["vy"] -= 1.35 * along * ny
+                        ball["vx"] *= 0.96
+                        ball["vy"] *= 0.96
+                        glass_particles.extend(_burst(ball, rng, fragment["fill"])[:6])
+                    break
             # safety net for non-finite coordinates only: the boundary keeps the rest in
             for ball in balls:
                 if not (math.isfinite(ball["x"]) and math.isfinite(ball["y"])):
@@ -741,46 +930,98 @@ def _simulate_multiplier(width, height, frames, fps, rng):
                 else:
                     _reflect_inside_arena(ball, cx, cy, r_max)
         balls.extend(new_balls)
+        glass_particles = _decay_particles(glass_particles, gravity, dt)
+
+        if reset_timer is None and _glass_broken_ratio(glass) > 0.8:
+            reset_timer = 2.0
+        if reset_timer is not None:
+            reset_timer -= dt
+            if reset_timer <= 0.0:             # a fresh sheet fades in after the pause
+                glass = _make_glass(rng, width, height)
+                glass_particles.clear()
+                glass_fade = 0.0
+                reset_timer = None
+        if glass_fade < 1.0:
+            glass_fade = min(1.0, glass_fade + dt / 0.9)
+
         yield {"kind": "multiplier", "arcs": [dict(arc) for arc in arcs],
                "multipliers": [dict(chip) for chip in multipliers],
                "balls": [dict(ball) for ball in balls],
+               "glass": _copy_glass(glass), "glass_fade": glass_fade,
+               "glass_particles": list(glass_particles),
                "ball_r": max(2.0, min_dim * 0.012)}
 
 
-@lru_cache(maxsize=16)
-def _glass_layer(width, height):
-    """Right half of the arena: frosted vertical gradient plus a lit centre edge."""
+def _rotated(local, angle_deg, origin_x, origin_y):
+    angle = math.radians(angle_deg)
+    cos_a, sin_a = math.cos(angle), math.sin(angle)
+    return [(origin_x + px * cos_a - py * sin_a,
+             origin_y + px * sin_a + py * cos_a) for px, py in local]
+
+
+def _glass_outline(fragment):
+    if fragment["state"] == "falling":
+        return _rotated(fragment["local"], fragment["angle"],
+                        fragment["x"], fragment["y"])
+    origin_x, origin_y = fragment["origin"]
+    return [(origin_x + px, origin_y + py) for px, py in fragment["local"]]
+
+
+def _glass_crack_lines(fragment):
+    if fragment["state"] == "falling":
+        return [_rotated(line, fragment["angle"], fragment["x"], fragment["y"])
+                for line in fragment["cracks"]]
+    origin_x, origin_y = fragment["origin"]
+    return [[(origin_x + px, origin_y + py) for px, py in line]
+            for line in fragment["cracks"]]
+
+
+def _draw_glass(frame, glass, fade, width, height):
+    """Composite the shard sheet: coloured fills, white edges and crack webs."""
     cx, cy = width / 2.0, height / 2.0
     r_max = min(width, height) * 0.45
-    dx = np.arange(width, dtype=np.float32)[None, :] - cx
-    dy = np.arange(height, dtype=np.float32)[:, None] - cy
-    inside = dx * dx + dy * dy <= r_max * r_max
-    mask = inside & (dx >= 0.0)
-    t = np.clip((dy + r_max) / (2.0 * max(1.0, r_max)), 0.0, 1.0)
-    top = np.array((255.0, 70.0, 225.0), dtype=np.float32)    # pink-violet
-    bottom = np.array((185.0, 255.0, 95.0), dtype=np.float32)  # lime-yellow
-    color = top + (bottom - top) * t[..., None]
-    alpha = 0.25 + 0.07 * t
-    edge = inside & (np.abs(dx) <= max(1.0, min(width, height) * 0.002))
-    color = np.where(edge[..., None], np.array((235.0, 240.0, 255.0), np.float32), color)
-    alpha = np.where(edge, 0.34, alpha)
-    active = (mask | edge)[..., None].astype(np.float32)
-    return active, color.astype(np.float32), alpha[..., None].astype(np.float32)
+    x0 = max(0, int(cx - r_max - 16))
+    x1 = min(width, int(cx + r_max + 16))
+    y0 = max(0, int(cy - r_max - 16))
+    y1 = height                               # falling shards can reach the bottom edge
+    if x1 <= x0 or y1 <= y0:
+        return frame
+    overlay = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
 
+    def offset(points):
+        return [(int(round(px)) - x0, int(round(py)) - y0) for px, py in points]
 
-def _apply_glass(frame):
-    height, width = frame.shape[:2]
-    cx, cy = width / 2.0, height / 2.0
-    radius = min(width, height) * 0.45
-    x0, x1 = max(0, int(cx)), min(width, int(cx + radius) + 1)
-    y0, y1 = max(0, int(cy - radius)), min(height, int(cy + radius) + 1)
-    active, color, alpha = _glass_layer(width, height)
-    active = active[y0:y1, x0:x1]
-    color = color[y0:y1, x0:x1]
-    mix = active * alpha[y0:y1, x0:x1]
+    for fragment in glass:                    # translucent coloured glass
+        if fragment["state"] == "gone":
+            continue
+        opacity = fragment["alpha"]
+        if fragment["state"] == "falling":
+            opacity *= fragment["fade"]
+        else:
+            opacity *= fade
+        alpha_byte = max(0, min(255, int(round(opacity * 255.0))))
+        draw.polygon(offset(_glass_outline(fragment)),
+                     fill=tuple(fragment["fill"]) + (alpha_byte,))
+    for fragment in glass:                    # white shard edges + cracks
+        if fragment["state"] == "gone":
+            continue
+        strength = fragment["fade"] if fragment["state"] == "falling" else fade
+        edge_byte = max(0, min(255, int(round(205.0 * strength))))
+        outline = offset(_glass_outline(fragment))
+        if len(outline) > 1:
+            draw.line(outline + [outline[0]], fill=(228, 236, 255, edge_byte), width=1)
+        if fragment["state"] in ("cracked", "falling"):
+            for line in _glass_crack_lines(fragment):
+                if len(line) > 1:
+                    draw.line(offset(line), fill=(244, 248, 255, edge_byte), width=1)
+
+    layer = np.array(overlay)
+    alpha = layer[..., 3:4].astype(np.float32) / 255.0
     base = frame[y0:y1, x0:x1].astype(np.float32)
-    frame[y0:y1, x0:x1] = np.clip(base * (1.0 - mix) + color * mix,
-                                  0, 255).astype(np.uint8)
+    frame[y0:y1, x0:x1] = np.clip(
+        base * (1.0 - alpha) + layer[..., :3].astype(np.float32) * alpha,
+        0, 255).astype(np.uint8)
     return frame
 
 
@@ -846,7 +1087,13 @@ def _draw_glossy_ball_pil(draw, ball):
 def _draw_multiplier_cv2(width, height, cx, cy, state):
     frame = np.empty((height, width, 3), dtype=np.uint8)
     frame[:] = BG
-    frame = _apply_glass(frame)
+    frame = _draw_glass(frame, state.get("glass", []),
+                        state.get("glass_fade", 1.0), width, height)
+    for spark in state.get("glass_particles", ()):
+        fade = max(0.0, spark["life"] / spark["total"])
+        cv2.circle(frame, (int(round(spark["x"])), int(round(spark["y"]))),
+                   max(1, int(round(2.0 + 2.5 * fade))),
+                   _shade(spark["color"], 0.45 + 0.55 * fade), -1, cv2.LINE_AA)
     thickness = max(1, int(min(width, height) * 0.011))
     arena = _max_radius(width, height)
     center = (int(round(cx)), int(round(cy)))
@@ -875,9 +1122,16 @@ def _draw_multiplier_cv2(width, height, cx, cy, state):
 def _draw_multiplier_pil(width, height, cx, cy, state):
     frame = np.empty((height, width, 3), dtype=np.uint8)
     frame[:] = BG
-    frame = _apply_glass(frame)
+    frame = _draw_glass(frame, state.get("glass", []),
+                        state.get("glass_fade", 1.0), width, height)
     image = Image.fromarray(frame)
     draw = ImageDraw.Draw(image)
+    for spark in state.get("glass_particles", ()):
+        fade = max(0.0, spark["life"] / spark["total"])
+        radius = 2.0 + 2.5 * fade
+        draw.ellipse((spark["x"] - radius, spark["y"] - radius,
+                      spark["x"] + radius, spark["y"] + radius),
+                     fill=_shade(spark["color"], 0.45 + 0.55 * fade))
     thickness = max(1, int(min(width, height) * 0.011))
     arena = _max_radius(width, height)
     _draw_arena_pil(draw, cx, cy, arena, thickness)
@@ -1014,7 +1268,7 @@ def _still_state(style, width, height, phase, seed):
                 "particles": [], "flashes": [], "ball_r": ball_r, "count": count,
                 "ball_color": NEON[int(rng.integers(0, len(NEON)))]}
     if style == "multiplier":
-        arcs, multipliers = _make_multiplier_world(rng, width, height)
+        arcs, multipliers, glass = _make_multiplier_world(rng, width, height)
         for arc in arcs:
             arc["start"] = (arc["start"] + arc["speed"] * float(phase)) % 360.0
         for chip in multipliers:
@@ -1022,8 +1276,16 @@ def _still_state(style, width, height, phase, seed):
             _place_multiplier(chip, cx, cy)
         balls = [_multiplier_ball(rng, width, height, min_dim, inside=True)
                  for _ in range(8)]
+        # show the mechanic in the preview: some shards cracked, one already falling
+        demo_ball = {"vx": 0.0, "vy": min_dim * 0.2}
+        for index, fragment in enumerate(glass[:3]):
+            _hit_glass_fragment(fragment, demo_ball, rng, min_dim, -5.0)
+            if index == 1:
+                _hit_glass_fragment(fragment, demo_ball, rng, min_dim, -5.0)
+                fragment["y"] += min_dim * 0.04
         return {"kind": "multiplier", "arcs": arcs, "multipliers": multipliers,
-                "balls": balls, "ball_r": max(2.0, min_dim * 0.012)}
+                "balls": balls, "ball_r": max(2.0, min_dim * 0.012),
+                "glass": glass, "glass_fade": 1.0, "glass_particles": []}
     # classic rings
     rings = _make_rings(rng, min_dim)
     _advance_rings(rings, float(phase))
