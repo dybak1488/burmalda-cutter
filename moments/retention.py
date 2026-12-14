@@ -1528,21 +1528,6 @@ def _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim):
     ball["vy"] = math.sin(angle) * speed
 
 
-def _steer_tunnel_ball(ball, ring, cx, cy, step):
-    """After 2.5 s without a breakthrough, gently lean toward the slit."""
-    gap = math.radians(ring["gap_center"])
-    target_x = cx + math.cos(gap) * ring["radius"]
-    target_y = cy + math.sin(gap) * ring["radius"]
-    target = math.atan2(target_y - ball["y"], target_x - ball["x"])
-    heading = math.atan2(ball["vy"], ball["vx"])
-    delta = (target - heading + math.pi) % (2.0 * math.pi) - math.pi
-    max_turn = math.radians(120.0) * step
-    turn = max(-max_turn, min(max_turn, delta))
-    cos_turn, sin_turn = math.cos(turn), math.sin(turn)
-    ball["vx"], ball["vy"] = (ball["vx"] * cos_turn - ball["vy"] * sin_turn,
-                              ball["vx"] * sin_turn + ball["vy"] * cos_turn)
-
-
 def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
     """Yield state dicts for the classic rings and the tunnel styles."""
     cx, cy = width / 2.0, height / 2.0
@@ -1558,7 +1543,6 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
     _reset_ball(ball, rng, cx, cy, min_dim)
     if tunnel:                   # the tunnel starts from its very centre
         _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim)
-    since_break = 0.0            # anti-stick timer for the tunnel
     trail = []
     particles = []
     dt = 1.0 / max(1, fps)
@@ -1569,12 +1553,9 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
         _advance_rings(rings, seconds)
         for _ in range(substeps):
             step = dt / substeps
-            since_break += step
             ball["vy"] += gravity * step
             ball["x"] += ball["vx"] * step
             ball["y"] += ball["vy"] * step
-            if tunnel and rings and since_break >= 2.5:
-                _steer_tunnel_ball(ball, rings[0], cx, cy, step)
             if not rings:
                 continue
             dx, dy = ball["x"] - cx, ball["y"] - cy
@@ -1595,14 +1576,12 @@ def _simulate_loop(width, height, frames, fps, rng, make_rings, kind):
                         math.radians(float(rng.uniform(-25.0, 25.0)))
                     ball["vx"] = math.cos(direction) * base_speed
                     ball["vy"] = math.sin(direction) * base_speed
-                    since_break = 0.0
                 if not rings:
                     rings = make_rings(rng, min_dim)
                     # a new batch starts from the centre, not from the escape point
                     if tunnel:
                         spin_dir = 1.0 if rings[0]["speed"] >= 0.0 else -1.0
                         _launch_tunnel_ball(ball, rng, cx, cy, rings, min_dim)
-                        since_break = 0.0
                     else:
                         _reset_ball(ball, rng, cx, cy, min_dim)
                         ball["x"], ball["y"] = cx, cy
