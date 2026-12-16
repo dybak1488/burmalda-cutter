@@ -8,15 +8,19 @@ import numpy as np
 from moments.audio_events import rms_event_features
 
 PROFILES = {
-    "game": dict(label="CS2 / игровой стрим", motion=.4, speech=.95,
+    "game": dict(label="CS2 / игровой стрим", motion=.4, speech=.80,
                  instruction="Важны необычное событие и реакция; обычная стрельба не хайлайт."),
-    "talk": dict(label="Разговорный стрим", motion=.1, speech=.98,
+    "talk": dict(label="Разговорный стрим", motion=.1, speech=.80,
                  instruction="Важны юмор, эмоция, история с развязкой и понятный контекст."),
     "podcast": dict(label="Подкаст", motion=0., speech=1.,
                     instruction="Важны законченная мысль, конкретный вывод и понятность без контекста; движение не критерий."),
 }
 DEFAULT_PROFILE = "game"
-HOOK_TOKENS = frozenset("как почему зачем секрет ошибка правда никогда главное смотри важно невероятно лайфхак факт проблема причина хитрость смысл запомни".split())
+HOOK_TOKENS = frozenset(
+    "как почему зачем секрет ошибка правда никогда главное смотри важно невероятно "
+    "лайфхак факт проблема причина хитрость смысл запомни "
+    "what bro clip clutch insane omg wtf".split()
+) | frozenset({"no way"})
 
 
 class CandidateScorer:
@@ -40,10 +44,13 @@ class CandidateScorer:
         duration = max(.001, end - start)
         words = self.clip_words(start, end)
         hook = self.clip_words(start, min(end, start + 3.))
-        tokens = set(re.findall(r"[\w]+", " ".join(w["word"].lower() for w in hook)))
+        hook_text = " ".join(w["word"].lower() for w in hook)
+        tokens = set(re.findall(r"[\w]+", hook_text))
+        single_tokens = {token for token in HOOK_TOKENS if " " not in token}
+        phrases = [token for token in HOOK_TOKENS if " " in token]
+        hook_hits = len(tokens & single_tokens) + sum(1 for phrase in phrases if phrase in hook_text)
         text = " ".join(w["word"] for w in words)
-        hook_strength = min(1., len(tokens & HOOK_TOKENS) * .35
-                            + (.2 if "?" in " ".join(w["word"] for w in hook) else 0.))
+        hook_strength = min(1., hook_hits * .35 + (.2 if "?" in hook_text else 0.))
         # Fast speech stops helping above conversational pace; it is not evidence of insight.
         pace = len(words) / duration
         pacing = min(1., pace / 1.5) * (1. if pace <= 4.5 else max(.5, 4.5 / pace))
@@ -62,6 +69,10 @@ class CandidateScorer:
         speech_score = (25. + 30. * hook_strength + 20. * pacing + 20. * completion) if words else 0.
         coverage = min(1., len(words) / max(1., duration * .8))
         speech_weight = PROFILES[self.profile]["speech"] * coverage
+        # Keep at least 20% weight for audio/motion dynamics on game and talk streams,
+        # so a loud emotional reaction is not buried under dense background speech.
+        if self.profile in ("game", "talk"):
+            speech_weight = min(speech_weight, .80)
         # A stray Whisper word must not switch the whole scoring formula.
         score = dynamics * (1. - speech_weight) + speech_score * speech_weight
         if self.profile == "podcast" and not words:

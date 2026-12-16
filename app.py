@@ -17,6 +17,7 @@ import json
 import queue
 import hashlib
 import html
+import ast
 import random
 import urllib.error
 import urllib.parse
@@ -28,8 +29,10 @@ from moments import output_history, editing, downloader
 from moments.retention import (
     DEFAULT_RETENTION_STYLE,
     RETENTION_STYLES,
+    RetentionCancelled,
     render_rings_retention,
     render_rings_still,
+    reset_gpu_errors,
     retention_style_key,
 )
 from moments.subtitle_dictionary import parse_dictionary, corrected_words, prompt_with_dictionary, EXAMPLE_DICTIONARY
@@ -910,8 +913,9 @@ LLM_RETRY_BATCH_SIZE = 2
 # Two empty answers in a row mean the provider is down: hammering it with the rest of the
 # shortlist only burns the budget, so the stage stops and math scoring takes over
 LLM_MAX_CONSECUTIVE_FAILURES = 2
-# Fragments the model never scored are dropped instead of being rendered by math score
-LLM_DROP_UNEVALUATED = True
+# Fragments the model never scored fall back to the math score instead of being dropped
+# silently; explicit is_ad verdicts are still removed.
+LLM_DROP_UNEVALUATED = False
 # Instant ad guard that needs no model at all: text + ±15 seconds around the fragment
 LLM_AD_STOP_PHRASES = (
     "по ссылке в описании",
@@ -1115,23 +1119,57 @@ def save_llm_verdict(model: str, text: str, verdict: dict, provider: str = "",
 
 
 def _parse_llm_json(text: str):
-    """Parses a JSON answer, cutting off ``` fences, <think> blocks and chatty text."""
+    """Parses a JSON answer, cutting off ``` fences,  thinking blocks and chatty text.
+
+    Local models sometimes answer with trailing commas, single quotes or extra prose
+    around several objects; the parser repairs those before giving up.
+    """
     if not text:
         return None
     # qwen3 may emit a reasoning block that eats the whole answer budget
-    cleaned = re.sub(r"<think>.*?(?:</think>|$)", "", text, flags=re.S).strip()
+    cleaned = re.sub(r" thinking.*?(?:|$)", "", text, flags=re.S).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     start = cleaned.find("{")
+    if start == -1:
+        return None
+
+    candidates = [cleaned[start:]]
     end = cleaned.rfind("}")
-    if start == -1 or end <= start:
-        return None
-    try:
-        data = json.loads(cleaned[start:end + 1])
-    except Exception:
-        return None
-    return data if isinstance(data, dict) else None
+    if end > start:
+        candidates.append(cleaned[start:end + 1])
+    repaired = [re.sub(r",(\s*[}\]])", r"\1", item) for item in candidates]
+
+    decoder = json.JSONDecoder()
+    for source in repaired:
+        for match in re.finditer(r"\{", source):
+            try:
+                data, _end = decoder.raw_decode(source, match.start())
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                return data
+    # last resort for single-quoted pseudo-JSON from tiny local models
+    for source in repaired:
+        end = source.rfind("}")
+        if end <= 0:
+            continue
+        snippet = source[:end + 1]
+        attempts = [snippet]
+        converted = re.sub(r"\btrue\b", "True", snippet)
+        converted = re.sub(r"\bfalse\b", "False", converted)
+        converted = re.sub(r"\bnull\b", "None", converted)
+        if converted != snippet:
+            attempts.append(converted)
+        for attempt in attempts:
+            try:
+                data = ast.literal_eval(attempt)
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                return data
+    return None
 
 
 def _call_ollama_native(base_url: str, model: str, system_prompt: str, user_prompt: str,
@@ -2401,6 +2439,67 @@ def _word_safe_start(words, target, lowest, highest):
     return min(boundaries, key=lambda value: (abs(value - target), value))
 
 
+def _word_ends_sentence(word):
+    """True when a Whisper word closes a sentence (punctuation may be followed by a quote)."""
+    text = str(word.get("word") or "").strip().rstrip("\"'»”’)]}")
+    return bool(text) and text[-1] in ".!?…"
+
+
+def _word_edge_values(word):
+    try:
+        start, end = float(word["start"]), float(word["end"])
+    except (KeyError, TypeError, ValueError):
+        return ()
+    if math.isfinite(start) and math.isfinite(end) and end > start:
+        return (start, end)
+    return ()
+
+
+def _snap_to_word_edge(target, lowest, highest, edges):
+    """Nearest precomputed word edge to target inside [lowest, highest]."""
+    position = bisect_left(edges, target)
+    options = []
+    if position < len(edges) and lowest <= edges[position] <= highest:
+        options.append(edges[position])
+    if position > 0 and lowest <= edges[position - 1] <= highest:
+        options.append(edges[position - 1])
+    if not options:
+        return target
+    return min(options, key=lambda value: (abs(value - target), value))
+
+
+def _word_safe_end(words, target, lowest, highest):
+    """Nearest word boundary to target inside [lowest, highest] (mirror of _word_safe_start).
+
+    Tail padding can land inside the next word; snapping keeps the clip from ending on a
+    chopped syllable while preserving the tail whenever a boundary is nearby.
+    """
+    if highest < lowest:
+        return target
+    spans = []
+    for word in words:
+        try:
+            start, end = float(word["start"]), float(word["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(start) and math.isfinite(end) and end > start:
+            spans.append((start, end))
+    if not spans:
+        return max(lowest, min(highest, target))
+
+    def cuts_a_word(value):
+        return any(start < value - 1e-8 and value + 1e-8 < end for start, end in spans)
+
+    boundaries = [lowest]
+    for start, end in spans:
+        for value in (start, end):
+            if lowest <= value <= highest and not cuts_a_word(value):
+                boundaries.append(value)
+    if not boundaries:
+        return max(lowest, min(highest, target))
+    return min(boundaries, key=lambda value: (abs(value - target), value))
+
+
 def find_juicy_clips(words, segments, rms_per_sec, visual_motion_per_sec, total_duration, juicy_threshold=75, target_len=40, max_clips=0, range_min=0.0, range_max=None, time_offset=0.0, *, blocked_intervals=()):
     """Scans the video, generates pause-aligned candidates, scores them, adds neat padding, and filters non-overlapping moments."""
     if not words or total_duration < 10:
@@ -2416,17 +2515,45 @@ def find_juicy_clips(words, segments, rms_per_sec, visual_motion_per_sec, total_
     if range_max is None:
         range_max = total_duration
 
-    pauses = [range_min]
+    min_len = max(15, target_len - 10)
+    max_len = min(60, target_len + 10)
     scorer = _candidate_scorer(words, rms_per_sec, visual_motion_per_sec, time_offset)
+
+    primary_pauses = []
+    finer_pauses = []
     for i in range(len(words) - 1):
         gap = words[i+1]["start"] - words[i]["end"]
         if gap >= 0.25:
-            pauses.append(words[i]["end"])
-    pauses.append(total_duration)
+            primary_pauses.append(words[i]["end"])
+        elif gap >= 0.12 or _word_ends_sentence(words[i]):
+            finer_pauses.append(words[i]["end"])
+
+    pauses = sorted(set([range_min] + primary_pauses + [total_duration]))
+    finer_pauses = sorted(set(finer_pauses))
+    word_edges = sorted({value for word in words for value in _word_edge_values(word)})
+    expanded = []
+    for left, right in zip(pauses, pauses[1:]):
+        expanded.append(left)
+        if right - left <= max_len:
+            continue
+        # Continuous speech can go minutes without a 0.25 s pause: subdivide those
+        # stretches by shorter gaps / sentence ends, and by evenly spaced edges last.
+        chain = sorted(set([left, right] + finer_pauses[
+            bisect_left(finer_pauses, left):bisect_right(finer_pauses, right)]))
+        for start_edge, end_edge in zip(chain, chain[1:]):
+            if end_edge - start_edge <= max_len:
+                continue
+            pieces = int(math.ceil((end_edge - start_edge) / float(max_len)))
+            step = (end_edge - start_edge) / float(pieces)
+            for index in range(1, pieces):
+                point = start_edge + index * step
+                expanded.append(_snap_to_word_edge(point, start_edge, end_edge, word_edges))
+        expanded.extend(chain[1:])
+    if pauses:
+        expanded.append(pauses[-1])
+    pauses = sorted(set(expanded))
 
     candidates = []
-    min_len = max(15, target_len - 10)
-    max_len = min(60, target_len + 10)
 
     for start_p in pauses:
         if start_p >= total_duration - min_len:
@@ -2453,22 +2580,24 @@ def find_juicy_clips(words, segments, rms_per_sec, visual_motion_per_sec, total_
     PADDING_SEC = 0.5
 
     for cand in candidates:
-        overlap = False
-        for sel in selected:
-            if not (cand["end"] <= sel["start"] or cand["start"] >= sel["end"]):
-                overlap = True
-                break
-        if not overlap:
-            padded_start = _word_safe_start(words, cand["start"] - PADDING_SEC,
-                                            range_min, cand["start"])
-            padded_end = min(range_max, cand["end"] + CLIP_TAIL_SECONDS)
-
-            cand["start"] = padded_start
-            cand["end"] = padded_end
-            cand["duration"] = padded_end - padded_start
-            if not filter_ad_candidates([cand], words, segments, blocked_intervals)[0]:
-                continue
-            selected.append(cand)
+        padded_start = _word_safe_start(words, cand["start"] - PADDING_SEC,
+                                        range_min, cand["start"])
+        raw_end = min(range_max, cand["end"] + CLIP_TAIL_SECONDS)
+        padded_end = _word_safe_end(words, raw_end, cand["end"], range_max)
+        if padded_end <= padded_start:
+            continue
+        # Check overlap after padding: two adjacent candidates may touch once their
+        # start/end are expanded, and overlapping exports must not be selected twice.
+        overlap = any(not (padded_end <= sel["start"] or padded_start >= sel["end"])
+                      for sel in selected)
+        if overlap:
+            continue
+        cand["start"] = padded_start
+        cand["end"] = padded_end
+        cand["duration"] = padded_end - padded_start
+        if not filter_ad_candidates([cand], words, segments, blocked_intervals)[0]:
+            continue
+        selected.append(cand)
 
     # Keep the N best moments by score first, then show them in chronological order.
     selected.sort(key=lambda x: x["score"], reverse=True)
@@ -4378,24 +4507,30 @@ def _render_karaoke_text(lines, accent_index, preset):
 
 def create_ass_subtitles(words, start_t, end_t, output_ass_path, margin_v=420, target_w=1080,
                          target_h=1920, style_name=None, font_size=None,
-                         hook_title: str = "", burn_hook_title: bool = False):
+                         hook_title: str = "", burn_hook_title: bool = False,
+                         scale_height: int = None):
     """Builds a karaoke ASS file: 1-2 short lines per phrase, the spoken word highlighted.
 
     With burn_hook_title the LLM clip title is also drawn in the upper part of the frame
     as a bold centred hook for the first four seconds (or the whole clip if shorter).
+
+    ``target_h`` is the real height of the frame libass renders into (a retention top
+    panel is shorter than the full video). ``scale_height`` keeps typography relative to
+    the full canvas so text does not shrink when the ASS is burned into a smaller panel.
     """
     preset = SUBTITLE_PRESETS.get(style_name) or SUBTITLE_PRESETS[DEFAULT_SUBTITLE_STYLE]
 
     clip_words = corrected_words([w for w in words if w["end"] > start_t and w["start"] < end_t],
                                  _active_dictionary())
 
-    scale_factor = target_h / 1920.0
+    layout_scale = max(1, int(target_h)) / 1920.0
+    font_scale = max(1, int(scale_height or target_h)) / 1920.0
     base_font_size = float(font_size) if font_size else 68.0
-    scaled_fontsize = max(24, int(round(base_font_size * scale_factor)))
-    scaled_margin_v = max(20, int(round(float(margin_v) * scale_factor)))
+    scaled_fontsize = max(24, int(round(base_font_size * font_scale)))
+    scaled_margin_v = max(20, int(round(float(margin_v) * layout_scale)))
 
     # ~0.6 em per uppercase Cyrillic glyph keeps a line inside the frame without touching edges
-    usable_width = max(200.0, target_w - 2 * max(12.0, 24.0 * scale_factor))
+    usable_width = max(200.0, target_w - 2 * max(12.0, 24.0 * font_scale))
     max_chars = int(usable_width / max(8.0, 0.60 * scaled_fontsize))
     max_chars = max(12, min(22, max_chars))
 
@@ -4403,7 +4538,7 @@ def create_ass_subtitles(words, start_t, end_t, output_ass_path, margin_v=420, t
     hook_enabled = bool(burn_hook_title and hook_text)
     hook_style = ""
     if hook_enabled:
-        hook_margin = max(20, int(round(120 * scale_factor)))
+        hook_margin = max(20, int(round(120 * layout_scale)))
         hook_style = (
             f"Style: HookTitle,{preset['font']},{scaled_fontsize},{preset['primary']},"
             f"{preset['primary']},&H00000000,&H90000000,-1,0,0,0,100,100,0,0,3,4,2,8,"
@@ -4582,7 +4717,7 @@ def render_clip_ffmpeg(
     audio_args = ["-af", audio_filter] if has_audio else []
 
     encoder_args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-                    "-c:a", "aac", "-b:a", "192k"]
+                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
     encode_tail = encoder_args + audio_args + OUTPUT_VIDEO_FLAGS + [output_mp4]
 
     # 1:1 and 16:9 keep the streamer inside the picture already: stacking the webcam on
@@ -4933,6 +5068,7 @@ def snapshot_render_settings(clip_format, crop_offset, layout_mode, webcam_pos, 
 
 def render_prepared_clips(job, clips, settings, progress=None, status=""):
     """One export implementation for automatic, reviewed and history jobs. No ASR/LLM."""
+    reset_gpu_errors()
     progress = progress or (lambda *args, **kwargs: None)
     run = _RUN_CONTEXT.get()
     if run is not None:
@@ -4947,6 +5083,14 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:8]
     clip_format = settings["clip_format"]
     target_w, target_h = FORMAT_RESOLUTIONS.get(clip_format, (1080, 1920))
+    # Retention layouts burn subtitles into the upper panel, not the full frame: build the
+    # ASS at that panel height while keeping typography scaled to the full canvas.
+    subtitle_target_h = target_h
+    effective_layout = _canonical_layout_mode(settings.get("layout_mode", ""))
+    if (effective_layout in (LAYOUT_RETENTION_RINGS, LAYOUT_WEBCAM_RETENTION_RINGS)
+            and clip_format not in WIDE_FORMATS):
+        main_h, _ret_h = retention_split_height(target_h)
+        subtitle_target_h = main_h + SEPARATOR_HEIGHT
     def files():
         return [result["path"] for result in results if result["path"].startswith(output_dir)]
     def feed():
@@ -4971,7 +5115,8 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
             ass_file = os.path.join(job["temp_dir"], "clip_%s.ass" % uuid.uuid4().hex)
             create_ass_subtitles(words=job["words"], start_t=clip["start"], end_t=clip["end"],
                                  output_ass_path=ass_file, margin_v=settings["margin_v"],
-                                 target_w=target_w, target_h=target_h,
+                                 target_w=target_w, target_h=subtitle_target_h,
+                                 scale_height=target_h,
                                  style_name=settings["subtitle_style"],
                                  font_size=settings["subtitle_font_size"],
                                  hook_title=clip.get("title", ""),
@@ -5013,6 +5158,8 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
             except (OSError, ValueError) as error:
                 status += " История/рецепт не сохранены: " + html.escape(str(error))
             yield feed(), files()
+        except RetentionCancelled:
+            break
         except Exception as error:
             if STOP_EVENT.is_set() or "остановлена пользователем" in str(error):
                 break
@@ -5067,6 +5214,7 @@ def process_video(
     Gradio passes the widget values positionally, so the parameter order below must match
     inputs=[...] in cut_btn.click(...) one to one (tests/test_ui_wiring.py pins it).
     """
+    reset_gpu_errors()
     # Every text-ish argument is coerced here: a single shifted widget would otherwise put a
     # bool or a number into a string parameter and fail much later inside .strip() / .startswith().
     local_path_input = str(local_path_input or "").strip()
@@ -5380,8 +5528,9 @@ def process_video(
                 llm_ok = True
                 # is_ad fragments are dropped outright; the rest keep the LLM score and title
                 clips_meta = [c for c in shortlist if not (c.get("llm") or {}).get("is_ad")]
-                # a fragment the model never scored is dropped too — an unchecked ad must not
-                # slip into the clips just because math scoring liked it
+                # Fragments the model never scored (truncated/broken JSON, budget cut) keep
+                # their math score by default: dropping them could empty the batch when a
+                # local model answers only part of the shortlist.
                 if LLM_DROP_UNEVALUATED:
                     clips_meta = [c for c in clips_meta if c.get("llm")]
                 for cand in clips_meta:
@@ -5432,7 +5581,7 @@ def process_video(
                                       summary["evaluated"] + summary["from_cache"], len(shortlist)))
                 if summary.get("invalid"):
                     llm_status += (" Фрагментов с некорректным ответом модели: %d; "
-                                   "неоценённые исключены."
+                                   "неоценённые остались с математическим скором."
                                    % summary["invalid"])
                 if summary.get("provider_down"):
                     llm_status += " Провайдер перестал отвечать; использованы только полученные оценки."

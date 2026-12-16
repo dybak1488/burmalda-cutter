@@ -311,9 +311,9 @@ class PipelineSelectionTests(unittest.TestCase):
         self.assertIn("до LLM", message)
         self.assertNotIn("провайдер", message.lower())
 
-    def test_partial_success_drops_unscored_candidates(self):
+    def test_partial_success_keeps_unscored_candidates_with_math_score(self):
         message, result = self.pipeline([candidate(0), candidate(100)], {100.: verdict(80)})
-        self.assertEqual(result["renders"], [100.])
+        self.assertEqual(result["renders"], [0., 100.])
         self.assertEqual(result["math_calls"], [])
         self.assertIn("без оценки: 1", message)
 
@@ -322,8 +322,9 @@ class PipelineSelectionTests(unittest.TestCase):
                        skipped=1, invalid=1, error="", provider_down=True, budget_hit=False)
         message, result = self.pipeline([candidate(0), candidate(100)],
                                         {0.: verdict(20)}, summary=summary)
-        self.assertEqual(result["renders"], [])
-        self.assertIn("не получили корректную оценку", message)
+        # the unscored candidate keeps its math score instead of being silently dropped
+        self.assertEqual(result["renders"], [100.])
+        self.assertIn("неоценённые остались с математическим скором", message)
         self.assertNotIn("не успели пройти оценку", message)
         self.assertIn("ниже порога", message)
 

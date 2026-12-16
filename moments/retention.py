@@ -1635,6 +1635,12 @@ def _gpu_record_success():
     _GPU_CONSECUTIVE_ERRORS = 0
 
 
+def reset_gpu_errors():
+    """Clear the consecutive-failure counter so a new run can retry the GPU."""
+    global _GPU_CONSECUTIVE_ERRORS
+    _GPU_CONSECUTIVE_ERRORS = 0
+
+
 def _gpu_renderer(width, height, create=True):
     """One standalone GL context per (thread, size); None -> CPU fallback."""
     if _GPU_CONSECUTIVE_ERRORS >= _GPU_ERROR_LIMIT:
@@ -1893,6 +1899,7 @@ def render_rings_retention(output_path: str, width: int, height: int, duration: 
 
     drainer = threading.Thread(target=drain_stderr, daemon=True)
     drainer.start()
+    render_failed = False
     try:
         for frame_index, state in enumerate(simulation):
             if stop_event is not None and stop_event.is_set():
@@ -1931,7 +1938,7 @@ def render_rings_retention(output_path: str, width: int, height: int, duration: 
             raise RuntimeError("FFmpeg не смог закодировать залипалку: %s"
                                % stderr_text()[:400])
     except BaseException:
-        remove_partial()
+        render_failed = True
         raise
     finally:
         close_stdin()
@@ -1945,4 +1952,8 @@ def render_rings_retention(output_path: str, width: int, height: int, duration: 
             process.stderr.close()
         except Exception:
             pass
+        # Windows keeps the output file locked until FFmpeg exits, so the partial
+        # file can only be removed after terminate_process() has waited for it.
+        if render_failed:
+            remove_partial()
     return output_path
