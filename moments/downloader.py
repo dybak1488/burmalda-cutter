@@ -7,7 +7,7 @@ downloaded file and honours a caller-provided stop event.
 
 import glob
 import os
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 try:  # the UI reports a clear message instead of failing to import
     import yt_dlp
@@ -74,8 +74,72 @@ def _usable_file(path):
     return None
 
 
-def _make_hook(progress_cb, stop_event):
+def _url_id_hints(url):
+    """Best-effort video ids from a URL so an existing download is reused without a network call."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    path_parts = [part for part in parts.path.split("/") if part]
+    hints = []
+    query = parse_qs(parts.query)
+    hints.extend(query.get("v") or ())
+    if host.endswith("youtu.be") and path_parts:
+        hints.append(path_parts[0])
+    if path_parts:
+        hints.append(path_parts[-1])
+        if host.endswith("twitch.tv") and len(path_parts) >= 2 and path_parts[-2] == "videos":
+            hints.append("v" + path_parts[-1])
+    seen = set()
+    for hint in hints:
+        hint = str(hint or "").strip()
+        if hint and len(hint) <= 128 and hint not in seen and "/" not in hint and "\\" not in hint:
+            seen.add(hint)
+            yield hint
+
+
+def _cached_file_from_url(output_dir, url):
+    for video_id in _url_id_hints(url):
+        cached = _cached_file(output_dir, video_id)
+        if cached is not None:
+            return cached
+    return None
+
+
+def _is_incomplete_download(path):
+    lower = os.path.basename(str(path or "")).lower()
+    return (lower.endswith(".part") or lower.endswith(".ytdl")
+            or ".part-frag" in lower)
+
+
+def _incomplete_temp_files(output_dir):
+    result = set()
+    try:
+        with os.scandir(output_dir) as entries:
+            for entry in entries:
+                if entry.is_file(follow_symlinks=False) and _is_incomplete_download(entry.name):
+                    result.add(os.path.abspath(entry.path))
+    except OSError:
+        pass
+    return result
+
+
+def _cleanup_temp_files(output_dir, before, observed):
+    candidates = set(observed)
+    candidates.update(_incomplete_temp_files(output_dir) - set(before))
+    for path in candidates:
+        try:
+            if os.path.isfile(path) and not os.path.islink(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def _make_hook(progress_cb, stop_event, temp_files=None):
     def hook(status):
+        if temp_files is not None and isinstance(status, dict):
+            for key in ("tmpfilename", "filename"):
+                value = status.get(key)
+                if isinstance(value, str) and _is_incomplete_download(value):
+                    temp_files.add(os.path.abspath(value))
         if stop_event is not None and stop_event.is_set():
             raise DownloadCancelled("Загрузка отменена.")
         if progress_cb is not None:
@@ -84,6 +148,28 @@ def _make_hook(progress_cb, stop_event):
             except Exception:  # a UI callback must never abort the download
                 pass
     return hook
+
+
+def _make_postprocessor_hook(progress_cb, stop_event):
+    def hook(status):
+        if stop_event is not None and stop_event.is_set():
+            raise DownloadCancelled("Загрузка отменена.")
+        if progress_cb is not None:
+            payload = dict(status) if isinstance(status, dict) else {}
+            payload["status"] = "postprocessing"
+            try:
+                progress_cb(payload)
+            except Exception:
+                pass
+    return hook
+
+
+def _notify_cached(progress_cb, path):
+    if progress_cb is not None:
+        try:
+            progress_cb({"status": "cached", "filename": path})
+        except Exception:
+            pass
 
 
 def _friendly_error(message):
@@ -126,39 +212,42 @@ def download_media(url, output_dir, quality="1080p", ffmpeg_bin=None,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "retries": 3,
-        "progress_hooks": [_make_hook(progress_cb, stop_event)],
+        "retries": 5,
+        "fragment_retries": 5,
+        "socket_timeout": 30,
+        "concurrent_fragment_downloads": 8,
+        "http_chunk_size": 10485760,
     }
+    observed_temp = set()
+    options["progress_hooks"] = [_make_hook(progress_cb, stop_event, observed_temp)]
+    options["postprocessor_hooks"] = [_make_postprocessor_hook(progress_cb, stop_event)]
     if ffmpeg_bin and (os.path.isabs(ffmpeg_bin) or os.path.isfile(ffmpeg_bin)):
         # without a local ffmpeg yt-dlp cannot merge separate video and audio;
         # a bare "ffmpeg" is left to PATH resolution instead of a fake path
         options["ffmpeg_location"] = ffmpeg_bin
 
+    before_temp = _incomplete_temp_files(output_dir)
     prepared = None
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=False) or {}
-            video_id = str(info.get("id") or "")
-            cached = _cached_file(output_dir, video_id)
+            cached = _cached_file_from_url(output_dir, url)
             if cached is not None:
-                if progress_cb is not None:
-                    try:
-                        progress_cb({"status": "cached", "filename": cached})
-                    except Exception:
-                        pass
+                _notify_cached(progress_cb, cached)
                 return cached
             if stop_event is not None and stop_event.is_set():
                 raise DownloadCancelled("Загрузка отменена.")
-            info = ydl.extract_info(url, download=True) or info
-            video_id = str(info.get("id") or video_id)
+            info = ydl.extract_info(url, download=True) or {}
+            video_id = str(info.get("id") or "")
             cached = _cached_file(output_dir, video_id)
             if cached is not None:
                 return cached
             if hasattr(ydl, "prepare_filename"):
                 prepared = ydl.prepare_filename(info)
     except DownloadCancelled:
+        _cleanup_temp_files(output_dir, before_temp, observed_temp)
         raise
     except Exception as error:
+        _cleanup_temp_files(output_dir, before_temp, observed_temp)
         raise RuntimeError(_friendly_error(error)) from error
 
     usable = _usable_file(prepared)

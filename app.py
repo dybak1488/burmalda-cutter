@@ -14,6 +14,7 @@ from functools import wraps
 import uuid
 import inspect
 import json
+import queue
 import hashlib
 import html
 import random
@@ -88,6 +89,10 @@ FINGERPRINT_SAMPLE_BYTES = 256 * 1024
 FINGERPRINT_HEAD_TAIL_BYTES = 1024 * 1024
 FINGERPRINT_FULL_HASH_LIMIT = 8 * 1024 * 1024
 UPLOAD_MAX_AGE_HOURS = 24
+DOWNLOADS_MAX_AGE_DAYS = 7
+INCOMPLETE_DOWNLOAD_SUFFIXES = (".part", ".ytdl")
+# Below this free-space threshold URL downloads and renders are refused with a clear message.
+MIN_FREE_DISK_BYTES = 2 * 1024 ** 3
 
 import gradio as gr  # noqa: E402
 from faster_whisper import WhisperModel  # noqa: E402
@@ -217,12 +222,24 @@ LAYOUT_PLAIN = "Обычный кроп"
 LAYOUT_WEBCAM_TOP = "Вебка сверху"
 LAYOUT_WEBCAM_SQUARE_BLUR = "Вебка сверху + 1:1 (блюр)"
 LAYOUT_CENTER_16_9_BLUR = "16:9 по центру (блюр)"
-LAYOUT_RETENTION_RINGS = "Кадр + залипалка (кольца)"
-LAYOUT_WEBCAM_RETENTION_RINGS = "Вебка + залипалка (кольца)"
+LAYOUT_RETENTION_RINGS = "Кадр + залипалка"
+LAYOUT_WEBCAM_RETENTION_RINGS = "Вебка + залипалка"
+# Labels saved in presets/recipes before the "(кольца)" suffix was retired.
+LEGACY_LAYOUT_ALIASES = {
+    "Кадр + залипалка (кольца)": LAYOUT_RETENTION_RINGS,
+    "Вебка + залипалка (кольца)": LAYOUT_WEBCAM_RETENTION_RINGS,
+}
 LAYOUT_BLUR_SIGMA = 25
 LAYOUT_BLUR_BRIGHTNESS = -0.08
 LAYOUT_CENTER_ASPECT = 16.0 / 9.0       # game picture is centred as a 16:9 band
 LAYOUT_RETENTION_MAIN_PCT = 0.62        # share of the height kept for the stream
+
+
+def _canonical_layout_mode(layout_mode) -> str:
+    """Maps legacy layout labels from old presets to the current choices."""
+    text = str(layout_mode or "").strip()
+    return LEGACY_LAYOUT_ALIASES.get(text, text)
+
 
 _PROFILE_SESSIONS = {}
 _PROFILE_LOCK = threading.Lock()
@@ -694,48 +711,124 @@ def save_analysis_cache(fingerprint, start, duration, words, segments,
 ORPHAN_TEMP_MAX_AGE_HOURS = 24
 
 
-def cleanup_orphan_run_dirs(base_dir: str, max_age_hours: float = ORPHAN_TEMP_MAX_AGE_HOURS) -> int:
-    """Remove review/history temp dirs a crashed or killed instance left in %TEMP%.
+def cleanup_orphan_run_dirs(base_dir: str, max_age_hours: float = ORPHAN_TEMP_MAX_AGE_HOURS,
+                            output_dir: str = None) -> int:
+    """Remove temp artefacts a crashed or killed instance left in %TEMP% and output/.
 
     A normal run removes its own directory in ProcessingRun._cleanup; only a hard kill
     (Task Manager, power loss, closed console) can strand a multi-GB source copy there.
-    Anything untouched for a day cannot belong to a live instance.
+    Anything untouched for a day cannot belong to a live instance. The same rule applies
+    to retention previews in %TEMP% and unfinished atomic renders in output/.
     """
-    if not base_dir or not os.path.isdir(base_dir):
-        return 0
     cutoff = time.time() - max_age_hours * 3600
     removed = 0
-    try:
-        entries = os.listdir(base_dir)
-    except OSError:
-        return 0
-    for name in entries:
-        if not (name.startswith("opus_run_") or name.startswith("history_")):
-            continue
-        path = os.path.join(base_dir, name)
+    if output_dir is None:
+        output_dir = _output_root()
+    if base_dir and os.path.isdir(base_dir):
         try:
-            if not os.path.isdir(path) or os.path.islink(path):
-                continue
-            if os.path.getmtime(path) >= cutoff:
-                continue
-            shutil.rmtree(path, ignore_errors=True)
-            removed += 1
+            entries = os.listdir(base_dir)
         except OSError:
-            continue
+            entries = []
+        for name in entries:
+            path = os.path.join(base_dir, name)
+            try:
+                if name.startswith("bc_retention_"):
+                    if os.path.islink(path) or not os.path.isfile(path):
+                        continue
+                    if os.path.getmtime(path) >= cutoff:
+                        continue
+                    os.remove(path)
+                    removed += 1
+                    continue
+                if not (name.startswith("opus_run_") or name.startswith("history_")):
+                    continue
+                if not os.path.isdir(path) or os.path.islink(path):
+                    continue
+                if os.path.getmtime(path) >= cutoff:
+                    continue
+                shutil.rmtree(path, ignore_errors=True)
+                removed += 1
+            except OSError:
+                continue
+    if output_dir and os.path.isdir(output_dir):
+        try:
+            output_entries = os.listdir(output_dir)
+        except OSError:
+            output_entries = []
+        for name in output_entries:
+            if not name.endswith(".partial.mp4"):
+                continue
+            path = os.path.join(output_dir, name)
+            try:
+                if os.path.islink(path) or not os.path.isfile(path):
+                    continue
+                if os.path.getmtime(path) >= cutoff:
+                    continue
+                os.remove(path)
+                removed += 1
+            except OSError:
+                continue
     return removed
 
 
-def cleanup_old_files(folder: str, max_age_hours: float = UPLOAD_MAX_AGE_HOURS) -> int:
-    """Deletes files older than max_age_hours from folder, plus any empty subfolders."""
+def check_free_disk_space(path: str, required_bytes: int = MIN_FREE_DISK_BYTES):
+    """Return a user-facing warning when the target filesystem has too little free space."""
+    target = os.path.abspath(path)
+    while target and not os.path.exists(target):
+        parent = os.path.dirname(target)
+        if parent == target:
+            break
+        target = parent
+    try:
+        usage = shutil.disk_usage(target)
+    except OSError:
+        return None
+    if usage.free >= required_bytes:
+        return None
+    return ("⚠️ Недостаточно свободного места на диске: доступно %.2f ГБ, "
+            "нужно минимум %.1f ГБ. Освободите место и повторите."
+            % (usage.free / (1024 ** 3), required_bytes / (1024 ** 3)))
+
+
+def disk_free_summary(path: str = None) -> str:
+    """Compact free-space line for the output folder shown next to history controls."""
+    target = os.path.abspath(path or os.path.join(CURRENT_DIR, "output"))
+    while target and not os.path.exists(target):
+        parent = os.path.dirname(target)
+        if parent == target:
+            break
+        target = parent
+    try:
+        usage = shutil.disk_usage(target)
+    except OSError:
+        return ""
+    free_gb = usage.free / (1024 ** 3)
+    total_gb = usage.total / (1024 ** 3)
+    icon = "⚠️" if usage.free < MIN_FREE_DISK_BYTES else "💾"
+    return ("%s Свободно на диске (output): %.1f ГБ из %.1f ГБ."
+            % (icon, free_gb, total_gb))
+
+
+def cleanup_old_files(folder: str, max_age_hours: float = UPLOAD_MAX_AGE_HOURS,
+                      incomplete_suffixes=INCOMPLETE_DOWNLOAD_SUFFIXES) -> int:
+    """Deletes files older than max_age_hours from folder, plus any empty subfolders.
+
+    incomplete_suffixes also removes unfinished temp downloads regardless of age.
+    """
     if not folder or not os.path.isdir(folder):
         return 0
     cutoff = time.time() - max_age_hours * 3600
+    suffixes = tuple(str(suffix).lower() for suffix in incomplete_suffixes)
     removed = 0
     for root, dirs, files in os.walk(folder, topdown=False):
         for name in files:
             path = os.path.join(root, name)
             try:
-                if os.path.getmtime(path) < cutoff:
+                lower = name.lower()
+                incomplete = bool(suffixes) and (
+                    lower.endswith(suffixes)
+                    or (".part" in suffixes and ".part-frag" in lower))
+                if incomplete or os.path.getmtime(path) < cutoff:
                     os.remove(path)
                     removed += 1
             except OSError:
@@ -2078,7 +2171,7 @@ def face_center_track(video_path, start_t, end_t, src_size=None, exclude_box=Non
         "-ss", f"{start_t:.3f}",
         "-to", f"{end_t:.3f}",
         "-i", video_path,
-        "-vf", f"scale={FACE_TRACK_WIDTH}:{FACE_TRACK_HEIGHT},fps={FACE_TRACK_FPS}",
+        "-vf", f"fps={FACE_TRACK_FPS},scale={FACE_TRACK_WIDTH}:{FACE_TRACK_HEIGHT}",
         "-f", "rawvideo",
         "-pix_fmt", "bgr24",
         "-"
@@ -2174,9 +2267,33 @@ _WHISPER_MODEL = None
 _WHISPER_LOCK = threading.Lock()
 
 
+WHISPER_MIN_CPU_THREADS = 4
+WHISPER_MAX_CPU_THREADS = 8
+
+
 def whisper_cpu_threads() -> int:
-    """Decoder threads: a long stream must use every core the machine has, not the default 4."""
-    return max(4, os.cpu_count() or 4)
+    """Decoder threads: physical cores (SMT hurts CTranslate2), capped at 8.
+
+    BURMALDA_WHISPER_THREADS overrides the automatic choice.
+    """
+    override = (os.environ.get("BURMALDA_WHISPER_THREADS") or "").strip()
+    if override:
+        try:
+            threads = int(override)
+        except ValueError:
+            threads = 0
+        if threads > 0:
+            return threads
+    physical = None
+    try:
+        import psutil  # noqa: PLC0415
+        physical = psutil.cpu_count(logical=False)
+    except Exception:
+        physical = None
+    if not physical:
+        physical = max(WHISPER_MIN_CPU_THREADS,
+                       (os.cpu_count() or WHISPER_MIN_CPU_THREADS) // 2)
+    return max(WHISPER_MIN_CPU_THREADS, min(WHISPER_MAX_CPU_THREADS, int(physical)))
 
 
 def get_whisper_model():
@@ -2822,6 +2939,7 @@ FACE_MODEL_PATH = os.path.join(CURRENT_DIR, "models", "face_detection_yunet_2023
 _MEDIA_SIZE_CACHE = {}
 _HAS_AUDIO_CACHE = {}
 _MEDIA_DURATION_CACHE = {}
+_MEDIA_PROBE_CACHE = {}
 _CV2_MODULE = None
 _CV2_CHECKED = False
 _FACE_DETECTOR = None
@@ -2845,25 +2963,43 @@ def _remember_media(cache, key, value):
         cache[key] = value
 
 
+def _probe_media(path: str, key):
+    """One ffmpeg header pass fills size, audio and duration caches together."""
+    if key is not None and key in _MEDIA_PROBE_CACHE:
+        size, has_audio, duration = _MEDIA_PROBE_CACHE[key]
+    else:
+        size, has_audio, duration = None, False, None
+        try:
+            text = run_subprocess_cancellable(
+                [FFMPEG_BIN, "-hide_banner", "-i", path], timeout_seconds=60,
+                log_level="info", allow_nonzero=True)
+            match = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", text)
+            if match:
+                size = (int(match.group(1)), int(match.group(2)))
+            has_audio = "Audio:" in text
+            match = re.search(r"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)", text)
+            if match:
+                hours, minutes, seconds = match.groups()
+                duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+        except Exception:
+            if STOP_EVENT.is_set():
+                raise RuntimeError("🛑 Бурмалда остановлена пользователем.")
+            size, has_audio, duration = None, False, None
+        if key is not None:
+            _remember_media(_MEDIA_PROBE_CACHE, key, (size, has_audio, duration))
+    if key is not None:
+        _remember_media(_MEDIA_SIZE_CACHE, key, size)
+        _remember_media(_HAS_AUDIO_CACHE, key, has_audio)
+        _remember_media(_MEDIA_DURATION_CACHE, key, duration)
+    return size, has_audio, duration
+
+
 def probe_video_size(path: str):
     """Cache dimensions by file identity, not just a reusable pathname."""
     key = _media_cache_key(path)
     if key is not None and key in _MEDIA_SIZE_CACHE:
         return _MEDIA_SIZE_CACHE[key]
-    size = None
-    try:
-        text = run_subprocess_cancellable(
-            [FFMPEG_BIN, "-hide_banner", "-i", path], timeout_seconds=60,
-            log_level="info", allow_nonzero=True)
-        match = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", text)
-        if match:
-            size = (int(match.group(1)), int(match.group(2)))
-    except Exception:
-        if STOP_EVENT.is_set():
-            raise RuntimeError("🛑 Бурмалда остановлена пользователем.")
-        size = None
-    _remember_media(_MEDIA_SIZE_CACHE, key, size)
-    return size
+    return _probe_media(path, key)[0]
 
 
 def probe_has_audio(path: str) -> bool:
@@ -2871,18 +3007,7 @@ def probe_has_audio(path: str) -> bool:
     key = _media_cache_key(path)
     if key is not None and key in _HAS_AUDIO_CACHE:
         return _HAS_AUDIO_CACHE[key]
-    has_audio = False
-    try:
-        text = run_subprocess_cancellable(
-            [FFMPEG_BIN, "-hide_banner", "-i", path], timeout_seconds=60,
-            log_level="info", allow_nonzero=True)
-        has_audio = "Audio:" in text
-    except Exception:
-        if STOP_EVENT.is_set():
-            raise RuntimeError("🛑 Бурмалда остановлена пользователем.")
-        has_audio = False
-    _remember_media(_HAS_AUDIO_CACHE, key, has_audio)
-    return has_audio
+    return _probe_media(path, key)[1]
 
 
 def _load_cv2():
@@ -3112,21 +3237,7 @@ def probe_video_duration(path: str):
     key = _media_cache_key(path)
     if key is not None and key in _MEDIA_DURATION_CACHE:
         return _MEDIA_DURATION_CACHE[key]
-    duration = None
-    try:
-        text = run_subprocess_cancellable(
-            [FFMPEG_BIN, "-hide_banner", "-i", path], timeout_seconds=60,
-            log_level="info", allow_nonzero=True)
-        match = re.search(r"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)", text)
-        if match:
-            hours, minutes, seconds = match.groups()
-            duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-    except Exception:
-        if STOP_EVENT.is_set():
-            raise RuntimeError("🛑 Бурмалда остановлена пользователем.")
-        duration = None
-    _remember_media(_MEDIA_DURATION_CACHE, key, duration)
-    return duration
+    return _probe_media(path, key)[2]
 
 
 def webcam_preview_geometry(src_size, clip_format="9:16", webcam_pos="Верхний левый угол",
@@ -3404,6 +3515,7 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
                    webcam_offset_x=0., webcam_offset_y=0., webcam_face_center=False, margin_v=420,
                    retention_style=None):
     """Only numpy/PIL and optional still-image YuNet: never open the source video."""
+    layout_mode = _canonical_layout_mode(layout_mode)
     if not cache or cache.get("frame") is None:
         return None, None, "👁 Выберите источник и нажмите «Проверить кадр».", cache
     frame = cache["frame"]
@@ -3673,6 +3785,8 @@ def _normalise_preset(values) -> dict:
                 preset[field] = int(round(number)) if isinstance(fallback, int) else number
             else:
                 text = str(raw or "").strip()
+                if field == "layout_mode":
+                    text = _canonical_layout_mode(text)
                 preset[field] = text if text in choices.get(field, ()) else fallback
         except (TypeError, ValueError, OverflowError):
             preset[field] = fallback
@@ -3872,13 +3986,27 @@ def history_clip_choices(run_id):
     return gr.update(choices=choices, value=None)
 
 
+def _history_post_text(record):
+    """Post description from the .txt sidecar, falling back to the stored title."""
+    sidecar = os.path.splitext(record["path"])[0] + ".txt"
+    try:
+        if (os.path.isfile(sidecar) and not os.path.islink(sidecar)
+                and os.path.getsize(sidecar) <= 64 * 1024):
+            with open(sidecar, encoding="utf-8") as handle:
+                return handle.read(4000).strip()
+    except (OSError, UnicodeDecodeError):
+        pass
+    return str(record.get("title") or "").strip()
+
+
 def show_history_clip(relative):
     records = output_history.inventory(_output_root())
     record = next((record for record in records if record["relative"] == relative), None)
     if record is None:
         return "Клип не выбран или больше не существует.", []
     clip = dict(record, index=record.get("index") or 1, duration=record.get("duration") or "?",
-                score=record.get("score") if record.get("score") is not None else "?")
+                score=record.get("score") if record.get("score") is not None else "?",
+                post_text=_history_post_text(record))
     detail = ("Источник: %s; таймкод: %s–%s с; режим: %s; профиль: %s."
               % (record["source"] or "неизвестен", record["start"] if record["start"] is not None else "?",
                  record["end"] if record["end"] is not None else "?", record["mode"] or "неизвестен",
@@ -3956,6 +4084,19 @@ def _allow_preview_source(path):
     return True
 
 
+def _post_copy_block(text):
+    """Escaped copyable post/title block shown in feed, history and review cards."""
+    escaped = html.escape(str(text or "").strip())
+    if not escaped:
+        return ""
+    return f"""
+            <div class="bc-post">
+                <pre class="bc-post-text">{escaped}</pre>
+                <button type="button" class="bc-copy"
+                        onclick="navigator.clipboard.writeText(this.parentElement.querySelector('.bc-post-text').innerText); this.textContent='✅ Скопировано'; setTimeout(() => this.textContent='📋 Копировать', 1500);">📋 Копировать</button>
+            </div>"""
+
+
 def _review_player_html(job, candidate_id=None):
     """Inline player positioned at the candidate window via the media fragment."""
     clips = job.get("clips") or []
@@ -3973,9 +4114,10 @@ def _review_player_html(job, candidate_id=None):
     if not _allow_preview_source(path):
         return ""
     url = html.escape(_clip_file_url(path), quote=True)
-    return ('<video src="%s#t=%.2f,%.2f" controls preload="metadata" playsinline '
-            'style="width:100%%; max-height:320px; border-radius:8px; '
-            'background:#0f172a;"></video>' % (url, start, end))
+    player = ('<video src="%s#t=%.2f,%.2f" controls preload="metadata" playsinline '
+              'style="width:100%%; max-height:320px; border-radius:8px; '
+              'background:#0f172a;"></video>' % (url, start, end))
+    return player + _post_copy_block(clip.get("title"))
 
 
 def review_preview(candidate_id, request: gr.Request):
@@ -4408,9 +4550,12 @@ def render_clip_ffmpeg(
     webcam_face_center: bool = False,
     uniquify: bool = False,
     retention_style: str = PRESET_FALLBACKS["retention_style"],
-    progress_cb=None
+    progress_cb=None,
+    temp_dir: str = None,
+    retention_fps: int = 30
 ):
     """Renders formatted clip with optional horizontal tracking, streamer webcam layout, and burned-in ASS subtitles using FFmpeg."""
+    layout_mode = _canonical_layout_mode(layout_mode)
     escaped_ass = escape_ffmpeg_path(ass_path)
     target_w, target_h = FORMAT_RESOLUTIONS.get(clip_format, (1080, 1920))
     # two-pass loudness normalisation (-14 LUFS), only when the source actually has audio
@@ -4491,11 +4636,36 @@ def render_clip_ffmpeg(
         main_h, ret_h = retention_split_height(target_h)
         ret_mp4 = None
         try:
-            fd, ret_mp4 = tempfile.mkstemp(prefix="bc_retention_", suffix=".mp4")
+            retention_dir = temp_dir or (os.path.dirname(ass_path) or None)
+            fd, ret_mp4 = tempfile.mkstemp(prefix="bc_retention_", suffix=".mp4",
+                                           dir=retention_dir)
             os.close(fd)
+            retention_share = 0.2
+            retention_fps_value = max(1, int(retention_fps or 30))
+
+            def retention_progress(frame_index, total_frames):
+                if progress_cb is None or not total_frames:
+                    return
+                fraction = min(1.0, (float(frame_index) + 1.0) / float(total_frames))
+                try:
+                    progress_cb(fraction * retention_share)
+                except Exception:
+                    pass
+
+            def encode_progress(fraction):
+                if progress_cb is None:
+                    return
+                try:
+                    clamped = max(0.0, min(1.0, float(fraction)))
+                    progress_cb(retention_share + clamped * (1.0 - retention_share))
+                except Exception:
+                    pass
+
             render_rings_retention(ret_mp4, target_w, ret_h, end_t - start_t,
-                                   fps=60, ffmpeg_bin=FFMPEG_BIN,
-                                   style=retention_style_key(retention_style))
+                                   fps=retention_fps_value, ffmpeg_bin=FFMPEG_BIN,
+                                   style=retention_style_key(retention_style),
+                                   stop_event=STOP_EVENT,
+                                   progress_cb=retention_progress)
             pad_top = (f"pad={target_w}:{main_h + SEPARATOR_HEIGHT}:0:0:"
                        f"color={SEPARATOR_COLOR},subtitles='{escaped_ass}'[top]")
             if webcam_retention_layout:
@@ -4529,7 +4699,7 @@ def render_clip_ffmpeg(
                 "-map", "[v]",
                 "-map", "0:a:0?",
             ] + encode_tail
-            run_ffmpeg_with_progress(cmd, end_t - start_t, progress_cb=progress_cb)
+            run_ffmpeg_with_progress(cmd, end_t - start_t, progress_cb=encode_progress)
         finally:
             if ret_mp4:
                 try:
@@ -4769,6 +4939,10 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
         run.rules = dict(settings.get("rules", run.rules))
     output_dir = _output_root()
     os.makedirs(output_dir, exist_ok=True)
+    disk_error = check_free_disk_space(output_dir)
+    if disk_error:
+        yield disk_error, []
+        return
     results, failures = [], []
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:8]
     clip_format = settings["clip_format"]
@@ -4812,7 +4986,8 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
                 "webcam_zoom", "webcam_offset_x", "webcam_offset_y", "webcam_face_center",
                 "uniquify", "retention_style")}
             render_clip_ffmpeg(video_path=job["working_video"], start_t=clip["start"], end_t=clip["end"],
-                               ass_path=ass_file, output_mp4=output, progress_cb=clip_progress, **geometry)
+                               ass_path=ass_file, output_mp4=output, progress_cb=clip_progress,
+                               temp_dir=job.get("temp_dir"), **geometry)
             post_text = "\n\n".join(part for part in (
                 str(clip.get("title") or "").strip(),
                 str(settings.get("post_template") or "").strip()) if part)
@@ -4897,7 +5072,7 @@ def process_video(
     local_path_input = str(local_path_input or "").strip()
     clip_format = str(clip_format or "9:16").strip() or "9:16"
     crop_offset = str(crop_offset or "Авто-трекинг").strip()
-    layout_mode = str(layout_mode or "Обычный кроп").strip()
+    layout_mode = _canonical_layout_mode(str(layout_mode or "Обычный кроп").strip())
     webcam_pos = str(webcam_pos or "Верхний левый угол").strip()
     subtitle_style = str(subtitle_style or DEFAULT_SUBTITLE_STYLE).strip()
     retention_style = str(retention_style or PRESET_FALLBACKS["retention_style"]).strip()
@@ -4913,7 +5088,12 @@ def process_video(
     viral_hooks = bool(viral_hooks)
 
     STOP_EVENT.clear()
-    
+
+    disk_error = check_free_disk_space(_output_root())
+    if disk_error:
+        yield disk_error, []
+        return
+
     raw_path, source_error = resolve_video_source(video_file, local_path_input)
     if source_error:
         yield source_error, []
@@ -5406,15 +5586,9 @@ def create_clips_feed_html(clips, clip_format: str = "9:16", status: str = ""):
         duration = html.escape(str(clip["duration"]))
         title_html = '<span class="bc-clip-name">%s</span>' % clip_title if clip_title else ""
         mode_html = '<span class="bc-clip-mode">%s</span>' % clip_mode if clip_mode else "<span></span>"
-        post_text = html.escape(str(clip.get("post_text") or "").strip())
-        post_html = ""
-        if post_text:
-            post_html = f"""
-            <div class="bc-post">
-                <pre class="bc-post-text">{post_text}</pre>
-                <button type="button" class="bc-copy"
-                        onclick="navigator.clipboard.writeText(this.parentElement.querySelector('.bc-post-text').innerText); this.textContent='✅ Скопировано'; setTimeout(() => this.textContent='📋 Копировать', 1500);">📋 Копировать</button>
-            </div>"""
+        copy_source = (str(clip.get("post_text") or "").strip()
+                       or str(clip.get("title") or "").strip())
+        post_html = _post_copy_block(copy_source)
         cards_html.append(f"""
         <article class="bc-clip-card" data-clip-id="{card_id}">
             <header class="bc-clip-head">
@@ -5450,9 +5624,95 @@ def make_clips_feed():
     return gr.HTML(value="", elem_id="live-clips", **kwargs)
 
 
+def _format_download_eta(seconds):
+    try:
+        value = int(float(seconds))
+    except (TypeError, ValueError):
+        return ""
+    if value < 0:
+        return ""
+    hours, remainder = divmod(value, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return "%d:%02d:%02d" % (hours, minutes, secs)
+    return "%02d:%02d" % (minutes, secs)
+
+
+def _download_stage_label(status):
+    phase = str(status.get("status") or "")
+    if phase in ("postprocessing", "postprocessor", "finished"):
+        return "Склейка FFmpeg"
+    info = status.get("info_dict") if isinstance(status.get("info_dict"), dict) else {}
+    vcodec = str(info.get("vcodec") or "").lower()
+    acodec = str(info.get("acodec") or "").lower()
+    has_video = bool(vcodec) and vcodec != "none"
+    has_audio = bool(acodec) and acodec != "none"
+    if has_audio and not has_video:
+        return "Скачивание аудио"
+    if has_video:
+        return "Скачивание видео"
+    filename = str(status.get("tmpfilename") or status.get("filename") or "").lower()
+    if any(ext in filename for ext in (".m4a", ".mp3", ".opus", ".aac", ".ogg")):
+        return "Скачивание аудио"
+    return "Скачивание видео"
+
+
+def format_download_progress(status):
+    """Readable Markdown line for url_status: stage, percent, speed and ETA."""
+    if not isinstance(status, dict):
+        return ""
+    phase = str(status.get("status") or "")
+    if phase == "cached":
+        name = os.path.basename(str(status.get("filename") or ""))
+        return "⚡ Файл уже скачан: **%s**." % name if name else "⚡ Файл уже скачан."
+    stage = _download_stage_label(status)
+    if phase in ("postprocessing", "postprocessor", "finished"):
+        pp = str(status.get("postprocessor") or "")
+        detail = " (%s)" % pp if pp else ""
+        return "🔗 **%s**%s — подготавливаю итоговый MP4..." % (stage, detail)
+    if phase != "downloading":
+        return ""
+    downloaded = status.get("downloaded_bytes")
+    total = status.get("total_bytes") or status.get("total_bytes_estimate")
+    try:
+        downloaded_f = float(downloaded) if downloaded is not None else None
+    except (TypeError, ValueError):
+        downloaded_f = None
+    try:
+        total_f = float(total) if total is not None else None
+    except (TypeError, ValueError):
+        total_f = None
+    parts = []
+    if downloaded_f is not None and total_f and total_f > 0:
+        percent = max(0.0, min(100.0, downloaded_f / total_f * 100.0))
+        filled = int(round(percent / 100.0 * 20))
+        bar = "█" * filled + "░" * (20 - filled)
+        parts.append("%s: **%.0f%%**" % (stage, percent))
+        parts.append("[%s]" % bar)
+        parts.append("%.1f / %.1f МБ" % (downloaded_f / 1048576.0, total_f / 1048576.0))
+    else:
+        parts.append(stage)
+        if downloaded_f is not None:
+            parts.append("%.1f МБ" % (downloaded_f / 1048576.0))
+    speed = status.get("speed")
+    try:
+        speed_f = float(speed) if speed is not None else None
+    except (TypeError, ValueError):
+        speed_f = None
+    if speed_f is not None and speed_f > 0:
+        parts.append("%.2f МБ/с" % (speed_f / 1048576.0))
+    eta = status.get("eta")
+    if eta is not None:
+        eta_text = _format_download_eta(eta)
+        if eta_text:
+            parts.append("ETA " + eta_text)
+    return "⏬ " + " · ".join(parts)
+
+
 def download_from_url(url, quality):
     """Fetch a VOD into downloads/ and put its path into the source field.
 
+    A generator: yt-dlp runs in a worker thread while url_status is streamed live.
     Registers a run so the Stop button (and the shared run lock) also covers
     the download; a second job is refused while either one is active.
     """
@@ -5460,29 +5720,99 @@ def download_from_url(url, quality):
     run = ProcessingRun()
     with _RUN_LOCK:
         if _ACTIVE_RUN is not None:
-            return gr.update(), "⏳ Идёт обработка. Дождитесь окончания или остановите её.", None
+            yield gr.update(), "⏳ Идёт обработка. Дождитесь окончания или остановите её.", None
+            return
         _ACTIVE_RUN = run
-    token = _RUN_CONTEXT.set(run)
+    events = queue.Queue()
+    last_emit = {"at": 0.0, "percent": None}
+
+    def emit_progress(status):
+        if not isinstance(status, dict):
+            return
+        now = time.monotonic()
+        phase = str(status.get("status") or "")
+        percent = None
+        if phase == "downloading":
+            downloaded = status.get("downloaded_bytes")
+            total = status.get("total_bytes") or status.get("total_bytes_estimate")
+            try:
+                if downloaded is not None and total:
+                    percent = float(downloaded) / float(total) * 100.0
+            except (TypeError, ValueError, ZeroDivisionError):
+                percent = None
+        if phase == "downloading" and percent is not None:
+            last_percent = last_emit["percent"]
+            if now - last_emit["at"] < 0.25 and last_percent is not None \
+                    and abs(percent - last_percent) < 1.0:
+                return
+        last_emit["at"] = now
+        if percent is not None:
+            last_emit["percent"] = percent
+        events.put(("progress", status))
+
+    def worker():
+        token = _RUN_CONTEXT.set(run)
+        try:
+            path = downloader.download_media(
+                url, DOWNLOADS_DIR, quality=quality, ffmpeg_bin=FFMPEG_BIN,
+                progress_cb=emit_progress, stop_event=run.cancelled
+            )
+            events.put(("done", path))
+        except downloader.DownloadCancelled:
+            events.put(("cancelled", None))
+        except Exception as error:
+            events.put(("error", str(error)))
+        finally:
+            _RUN_CONTEXT.reset(token)
+            events.put(("end", None))
+
     try:
-        path = downloader.download_media(
-            url, DOWNLOADS_DIR, quality=quality, ffmpeg_bin=FFMPEG_BIN,
-            stop_event=run.cancelled
-        )
-    except downloader.DownloadCancelled:
-        return gr.update(), "🛑 Загрузка отменена.", None
-    except Exception as error:
-        return gr.update(), "⚠️ " + str(error), None
+        disk_error = check_free_disk_space(DOWNLOADS_DIR)
+        if disk_error:
+            yield gr.update(), disk_error, None
+            return
+        yield gr.update(), "⏬ Начинаю загрузку по ссылке...", gr.update()
+        worker_thread = threading.Thread(target=worker, daemon=True)
+        run.workers.append(worker_thread)
+        worker_thread.start()
+        last_text = ""
+        while True:
+            try:
+                kind, payload = events.get(timeout=0.2)
+            except queue.Empty:
+                if run.cancelled.is_set():
+                    stopping = "🛑 Останавливаю загрузку..."
+                    if stopping != last_text:
+                        last_text = stopping
+                        yield gr.update(), stopping, gr.update()
+                continue
+            if kind == "progress":
+                text = format_download_progress(payload)
+                if text and text != last_text:
+                    last_text = text
+                    yield gr.update(), text, gr.update()
+            elif kind == "done":
+                path = payload
+                try:
+                    size_mb = os.path.getsize(path) / (1024 * 1024)
+                except OSError:
+                    size_mb = 0.0
+                yield (path,
+                       "✅ Скачано: **%s** (%.1f МБ). Путь подставлен в поле источника." %
+                       (os.path.basename(path), size_mb),
+                       None)
+                return
+            elif kind == "cancelled":
+                yield gr.update(), "🛑 Загрузка отменена.", None
+                return
+            elif kind == "error":
+                yield gr.update(), "⚠️ " + str(payload), None
+                return
+            elif kind == "end":
+                yield gr.update(), "⚠️ Загрузка завершилась без файла.", None
+                return
     finally:
-        _RUN_CONTEXT.reset(token)
         run.finish()
-    try:
-        size_mb = os.path.getsize(path) / (1024 * 1024)
-    except OSError:
-        size_mb = 0.0
-    return (path,
-            "✅ Скачано: **%s** (%.1f МБ). Путь подставлен в поле источника." %
-            (os.path.basename(path), size_mb),
-            None)
 
 
 CUSTOM_CSS = """
@@ -6156,7 +6486,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                                 info=("«1:1 (блюр)» — вебка и квадрат игры; "
                                       "«16:9 по центру (блюр)» — весь кадр игры "
                                       "с размытым фоном; «залипалка» — игра или "
-                                      "вебка сверху, кольца снизу (9:16 и 4:5)")
+                                      "вебка сверху, залипалка снизу (9:16 и 4:5)")
                             )
                             webcam_pos = gr.Dropdown(
                                 choices=["Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
@@ -6422,6 +6752,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             with gr.Row():
                 open_folder_btn = gr.Button("📂 Открыть папку output", size="sm")
             folder_status = gr.Markdown("", elem_classes=["preset-status"])
+            disk_status = gr.Markdown("", elem_classes=["preset-status"])
             file_output = gr.Files(label="Файлы для скачивания", visible=True)
             with gr.Group(elem_classes=["sub-card", "review-card"]):
                 gr.Markdown("📝 Ревью кандидатов", elem_classes=["panel-title"])
@@ -6636,13 +6967,15 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
         fn=open_output_folder,
         inputs=[],
         outputs=[folder_status]
-    )
+    ).then(fn=disk_free_summary, outputs=[disk_status])
     history_refresh.click(fn=refresh_output_history, inputs=[history_runs],
                           outputs=[history_runs, history_status])
     demo.load(fn=refresh_output_history, outputs=[history_runs, history_status])
+    demo.load(fn=disk_free_summary, outputs=[disk_status])
     for finished in (cut_event, review_event, rerender_event):
         finished.then(fn=refresh_output_history, inputs=[history_runs],
                       outputs=[history_runs, history_status])
+        finished.then(fn=disk_free_summary, outputs=[disk_status])
     history_runs.change(fn=history_clip_choices, inputs=[history_runs], outputs=[history_selection])
     history_selection.change(fn=show_history_clip, inputs=[history_selection],
                              outputs=[history_preview, history_files])
@@ -6720,9 +7053,14 @@ if __name__ == "__main__":
     if removed_cache:
         print(f"Убрано старых файлов из .cache: {removed_cache}")
 
-    removed_orphans = cleanup_orphan_run_dirs(tempfile.gettempdir())
+    removed_downloads = cleanup_old_files(DOWNLOADS_DIR, DOWNLOADS_MAX_AGE_DAYS * 24,
+                                          incomplete_suffixes=INCOMPLETE_DOWNLOAD_SUFFIXES)
+    if removed_downloads:
+        print(f"Убрано старых/незавершённых файлов из downloads: {removed_downloads}")
+
+    removed_orphans = cleanup_orphan_run_dirs(tempfile.gettempdir(), output_dir=output_directory)
     if removed_orphans:
-        print(f"Убрано осиротевших временных папок: {removed_orphans}")
+        print(f"Убрано осиротевших временных файлов и папок: {removed_orphans}")
 
     # One job at a time: two parallel renders on a long stream fight for the CPU and
     # memory, which is exactly when the page starts timing out.

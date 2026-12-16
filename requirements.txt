@@ -1,7 +1,7 @@
-gradio>=4.0.0
-faster-whisper>=1.0.0
-numpy
-scipy
-moderngl>=5.0.0
-opencv-python-headless
-yt-dlp>=2024.1.0
+gradio>=4.0.0,<7.0.0
+faster-whisper>=1.0.0,<2.0.0
+numpy<3.0.0
+scipy<2.0.0
+moderngl>=5.0.0,<6.0.0
+opencv-python-headless<5.0.0
+yt-dlp>=2024.1.0,<2027.0.0

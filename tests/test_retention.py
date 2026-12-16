@@ -359,8 +359,8 @@ class RetentionStyleTests(unittest.TestCase):
 
         ball = retention_module._multiplier_ball(
             np.random.default_rng(3), width, height, float(min(width, height)))
-        self.assertAlmostEqual(ball["x"], cx - r_max * 0.82, places=5)
-        self.assertAlmostEqual(ball["y"], cy - r_max * 0.15, places=5)
+        self.assertAlmostEqual(ball["x"], cx - r_max * 0.76, places=5)
+        self.assertAlmostEqual(ball["y"], cy - r_max * 0.42, places=5)
         self.assertGreater(ball["vx"], 0.0, "стартовый бросок идёт вправо")
         self.assertGreater(ball["vy"], 0.0, "стартовый бросок идёт вниз")
         self.assertGreater(ball["vy"], ball["vx"],
@@ -422,12 +422,12 @@ class RetentionStyleTests(unittest.TestCase):
                                      "шарик вылетел за пределы R_max")
         self.assertGreater(checked, 0)
 
-    def test_default_fps_is_sixty(self):
+    def test_default_fps_is_thirty(self):
         import inspect
         from moments import retention as retention_module
-        self.assertEqual(retention_module.RETENTION_FPS, 60)
+        self.assertEqual(retention_module.RETENTION_FPS, 30)
         signature = inspect.signature(retention_module.render_rings_retention)
-        self.assertEqual(signature.parameters["fps"].default, 60)
+        self.assertEqual(signature.parameters["fps"].default, 30)
 
     def test_countdown_erodes_its_donut_mask(self):
         from moments import retention as retention_module

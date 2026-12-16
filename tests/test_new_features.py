@@ -257,6 +257,15 @@ class PostDescriptionTests(unittest.TestCase):
         self.assertIn("&lt;b&gt;поста&lt;/b&gt;", markup)
         self.assertNotIn("<b>поста</b>", markup)
 
+    def test_card_with_only_title_still_has_copy_button(self):
+        markup = app.create_clips_feed_html([dict(
+            path=os.path.join(self.temp, "y.mp4"), score=80, index=1, duration=10,
+            title="Только <заголовок>")])
+        self.assertIn("bc-post-text", markup)
+        self.assertIn("📋 Копировать", markup)
+        self.assertIn("Только &lt;заголовок&gt;", markup)
+        self.assertNotIn("<заголовок>", markup)
+
 
 if __name__ == "__main__":
     unittest.main()

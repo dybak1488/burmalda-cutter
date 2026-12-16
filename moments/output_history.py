@@ -139,5 +139,11 @@ def delete_clip(root, relative, confirmed=False):
         os.remove(path)
     except OSError as error:
         return "⚠️ Не удалось удалить клип: " + str(error)
+    sidecar = os.path.splitext(path)[0] + ".txt"
+    try:
+        if os.path.isfile(sidecar) or os.path.islink(sidecar):
+            os.remove(sidecar)
+    except OSError:
+        pass
     # Stale manifest entries are ignored by inventory; never rewrite unrelated runs.
     return "🗑 Клип удалён: " + os.path.basename(path)

@@ -7,8 +7,8 @@ Four styles share one renderer API:
 ``countdown``   — a thick granular donut and a big counter (550 -> 0) that
                   decrements every time the ball bites a fresh piece of the wall;
 ``multiplier``  — balls trapped in a closed arena bounce off 6–7 warm arcs and
-                  split on x2/x3/x4 chips; a smooth stained-glass sheet covers the
-                  right half and cracks, then falls away shard by shard.
+                  split on x3/x4/x5/x6 chips; a smooth stained-glass sheet covers
+                  the right half and cracks, then falls away shard by shard.
 
 Every style fills the whole panel: the outer radius is 90% of the shortest side
 (``R_max = 0.45 * min(width, height)``), and the background is pure black.
@@ -22,6 +22,7 @@ import math
 import os
 import subprocess
 import threading
+import time
 from functools import lru_cache
 
 import numpy as np
@@ -48,11 +49,11 @@ RETENTION_STYLES = {
     "rings": "Шарик в кольцах (классика)",
     "tunnel": "Тоннель из 28 колец (пожиратель)",
     "countdown": "Счетчик отскоков (550 -> 0)",
-    "multiplier": "Чаша дуг с множителями (x2 / x3)",
+    "multiplier": "Чаша дуг с множителями (x3 / x4 / x5 / x6)",
 }
 DEFAULT_RETENTION_STYLE = "rings"
 
-RETENTION_FPS = 60
+RETENTION_FPS = 30
 MAX_MULTIPLIER_BALLS = 28
 MULTIPLIER_BOUNCE = 0.93
 MULTIPLIER_ARC_COLORS = (
@@ -87,6 +88,10 @@ def _ffmpeg(explicit=None):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     local = os.path.join(root, "ffmpeg.exe")
     return local if os.path.isfile(local) else "ffmpeg"
+
+
+class RetentionCancelled(RuntimeError):
+    """Raised when stop_event fires while rendering the retention animation."""
 
 
 def _even(value):
@@ -937,7 +942,7 @@ def _copy_glass(glass):
 
 
 def _make_multiplier_world(rng, width, height):
-    """Six lower bowl arcs, a bottom x3 pickup and a right-hand chip ladder."""
+    """Six lower bowl arcs, a bottom x3 pickup and a right-hand x3–x6 ladder."""
     cx, cy = width / 2.0, height / 2.0
     min_dim = float(min(width, height))
     r_max = min_dim * 0.45
@@ -962,7 +967,7 @@ def _make_multiplier_world(rng, width, height):
             "orbit": math.hypot(offset_x, offset_y), "speed": 0.0,
             "label": label, "radius": chip_radius, "color": color,
             "hidden": hidden, "revealed": not hidden, "push": push,
-            "hit_pad": hit_pad, "charges": 6,
+            "hit_pad": hit_pad, "charges": 6, "max_charges": 6,
         }
 
     multipliers = [
@@ -998,8 +1003,9 @@ def _multiplier_ball(rng, width, height, min_dim, inside=False):
     radius = max(2.5, min_dim * 0.015) * rng.uniform(0.9, 1.15)
     cx, cy = width / 2.0, height / 2.0
     r_max = min_dim * 0.45
-    x = cx - r_max * 0.82
-    y = cy - r_max * 0.15
+    # start in the outer channel, clear of the 0.82·R_max outer arc
+    x = cx - r_max * 0.76
+    y = cy - r_max * 0.42
     # down-right, hugged by the arena rim and the outermost bowl arc
     angle = math.radians(float(rng.uniform(62.0, 76.0)))
     speed = r_max * float(rng.uniform(0.95, 1.10))
@@ -1037,7 +1043,7 @@ def _reflect_inside_arena(ball, cx, cy, r_max):
     return True
 
 
-def _simulate_multiplier(width, height, frames, fps, rng):
+def _simulate_multiplier(width, height, frames, fps, rng, snapshot_glass=True):
     cx, cy = width / 2.0, height / 2.0
     min_dim = float(min(width, height))
     r_max = min_dim * 0.45
@@ -1048,7 +1054,7 @@ def _simulate_multiplier(width, height, frames, fps, rng):
     reset_timer = None
     collapse_timer = None
     gravity = min_dim * 0.75
-    split_budget = {"x2": 1, "x3": 3, "x4": 3, "x5": 3, "x6": 3}
+    split_budget = {"x3": 3, "x4": 3, "x5": 3, "x6": 3}
     dt = 1.0 / max(1, fps)
     substeps = 2
 
@@ -1058,7 +1064,7 @@ def _simulate_multiplier(width, height, frames, fps, rng):
             arc["start"] = (arc["start"] + arc["speed"] * dt) % 360.0
 
         for chip in multipliers:               # bonus chips appear only through holes
-            if chip.get("hidden"):
+            if chip.get("hidden") and not chip.get("revealed"):
                 chip["revealed"] = not _chip_is_covered(chip, glass)
 
         for fragment in glass:                 # detached shards fall and fade out
@@ -1232,13 +1238,18 @@ def _simulate_multiplier(width, height, frames, fps, rng):
                 glass_fade = 0.0
                 reset_timer = None
                 collapse_timer = None
+                for chip in multipliers:       # hidden chips hide again behind new glass
+                    if chip.get("hidden"):
+                        chip["revealed"] = False
+                        chip["charges"] = chip.get("max_charges", chip.get("charges", 6))
         if glass_fade < 1.0:
             glass_fade = min(1.0, glass_fade + dt / 0.9)
 
         yield {"kind": "multiplier", "arcs": [dict(arc) for arc in arcs],
                "multipliers": [dict(chip) for chip in multipliers],
                "balls": [dict(ball) for ball in balls],
-               "glass": _copy_glass(glass), "glass_fade": glass_fade,
+               "glass": _copy_glass(glass) if snapshot_glass else glass,
+               "glass_fade": glass_fade,
                "glass_particles": list(glass_particles),
                "ball_r": max(2.5, min_dim * 0.015)}
 
@@ -1610,44 +1621,64 @@ def _simulate(width, height, frames, fps, rng):
 
 
 _GPU_RENDERERS = {}
-_GPU_DISABLED = False
+_GPU_CONSECUTIVE_ERRORS = 0
+_GPU_ERROR_LIMIT = 3
 
 
-def _gpu_renderer(width, height):
+def _gpu_record_error():
+    global _GPU_CONSECUTIVE_ERRORS
+    _GPU_CONSECUTIVE_ERRORS += 1
+
+
+def _gpu_record_success():
+    global _GPU_CONSECUTIVE_ERRORS
+    _GPU_CONSECUTIVE_ERRORS = 0
+
+
+def _gpu_renderer(width, height, create=True):
     """One standalone GL context per (thread, size); None -> CPU fallback."""
-    global _GPU_DISABLED
-    if _GPU_DISABLED:
+    if _GPU_CONSECUTIVE_ERRORS >= _GPU_ERROR_LIMIT:
         return None
     try:
         from moments import retention_gpu
         if not retention_gpu.available():
             return None
     except Exception:
-        _GPU_DISABLED = True
+        _gpu_record_error()
         return None
     key = (threading.get_ident(), int(width), int(height))
     renderer = _GPU_RENDERERS.get(key)
     if renderer is not None:
         return renderer
+    if not create:
+        return None
     try:
         renderer = retention_gpu.RetentionGL(width, height)
     except Exception:
-        _GPU_DISABLED = True
+        _gpu_record_error()
         return None
     if len(_GPU_RENDERERS) >= 4:
+        for stale in _GPU_RENDERERS.values():
+            try:
+                stale.release()
+            except Exception:
+                pass
         _GPU_RENDERERS.clear()
     _GPU_RENDERERS[key] = renderer
     return renderer
 
 
-def _render_frame(state, width, height):
-    global _GPU_DISABLED
-    renderer = _gpu_renderer(width, height)
+def _drop_gpu_renderer(width, height):
+    key = (threading.get_ident(), int(width), int(height))
+    renderer = _GPU_RENDERERS.pop(key, None)
     if renderer is not None:
         try:
-            return renderer.render(state)
+            renderer.release()
         except Exception:
-            _GPU_DISABLED = True
+            pass
+
+
+def _render_frame_cpu(state, width, height):
     cx, cy = width / 2.0, height / 2.0
     if state["kind"] in ("rings", "tunnel"):
         tunnel = state["kind"] == "tunnel"
@@ -1660,6 +1691,20 @@ def _render_frame(state, width, height):
     if state["kind"] == "countdown":
         return _draw_countdown_scene(width, height, cx, cy, state)
     return _draw_multiplier_scene(width, height, cx, cy, state)
+
+
+def _render_frame(state, width, height, allow_gpu_create=True):
+    renderer = _gpu_renderer(width, height, create=allow_gpu_create)
+    if renderer is not None:
+        try:
+            frame = renderer.render(state)
+        except Exception:
+            _gpu_record_error()
+            _drop_gpu_renderer(width, height)
+        else:
+            _gpu_record_success()
+            return frame
+    return _render_frame_cpu(state, width, height)
 
 
 def _still_state(style, width, height, phase, seed):
@@ -1733,24 +1778,51 @@ def render_rings_still(width, height, phase=0.0, seed=1, style="rings"):
     """One schematic frame for the UI preview (no physics, deterministic)."""
     width, height = _even(width), _even(height)
     key = retention_style_key(style)
-    return _render_frame(_still_state(key, width, height, phase, seed), width, height)
+    return _render_frame(_still_state(key, width, height, phase, seed), width, height,
+                          allow_gpu_create=False)
 
 
 def render_rings_retention(output_path: str, width: int, height: int, duration: float,
                            fps: int = RETENTION_FPS, seed: int = None,
-                           ffmpeg_bin: str = None, style: str = "rings") -> str:
-    """Render the retention animation into a silent H.264 MP4 and return its path."""
+                           ffmpeg_bin: str = None, style: str = "rings",
+                           stop_event=None, progress_cb=None,
+                           timeout_seconds=None) -> str:
+    """Render the retention animation into a silent H.264 MP4 and return its path.
+
+    ``proc.stderr`` is drained in a background thread so FFmpeg can never block on a
+    full pipe.  ``stop_event`` cancels the render, ``timeout_seconds`` bounds slow
+    runs (default: 6x the clip duration, at least 60 s) and
+    ``progress_cb(frame_index, total_frames)`` reports frame progress.
+    """
     width, height = _even(width), _even(height)
     key = retention_style_key(style)
     fps = max(1, int(fps))
-    frames = max(1, int(round(max(0.0, float(duration)) * fps)))
+    duration_value = max(0.0, float(duration))
+    frames = max(1, int(round(duration_value * fps)))
+    if timeout_seconds is None:
+        timeout_seconds = max(60.0, duration_value * 6.0)
+    else:
+        timeout_seconds = float(timeout_seconds)
+
+    def remove_partial():
+        try:
+            if output_path and os.path.isfile(output_path):
+                os.remove(output_path)
+        except OSError:
+            pass
+
+    if stop_event is not None and stop_event.is_set():
+        remove_partial()
+        raise RetentionCancelled("🛑 Бурмалда остановлена пользователем.")
+
     rng = np.random.default_rng(seed)
     if key == "tunnel":
         simulation = _simulate_loop(width, height, frames, fps, rng, _make_tunnel, "tunnel")
     elif key == "countdown":
         simulation = _simulate_countdown(width, height, frames, fps, rng)
     elif key == "multiplier":
-        simulation = _simulate_multiplier(width, height, frames, fps, rng)
+        simulation = _simulate_multiplier(width, height, frames, fps, rng,
+                                          snapshot_glass=False)
     else:
         simulation = _simulate(width, height, frames, fps, rng)
     ffmpeg = _ffmpeg(ffmpeg_bin)
@@ -1761,22 +1833,116 @@ def render_rings_retention(output_path: str, width: int, height: int, duration: 
         "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart", output_path,
     ]
+    started = time.monotonic()
     process = subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
-    error = b""
+    stderr_tail = bytearray()
+    stderr_lock = threading.Lock()
+    stderr_limit = 8192
+
+    def drain_stderr():
+        try:
+            while True:
+                chunk = process.stderr.readline(4096)
+                if not chunk:
+                    break
+                with stderr_lock:
+                    stderr_tail.extend(chunk)
+                    overflow = len(stderr_tail) - stderr_limit
+                    if overflow > 0:
+                        del stderr_tail[:overflow]
+        except Exception:
+            pass
+        finally:
+            try:
+                process.stderr.close()
+            except Exception:
+                pass
+
+    def stderr_text():
+        with stderr_lock:
+            return bytes(stderr_tail).decode("utf-8", "replace").strip()
+
+    def close_stdin():
+        try:
+            if process.stdin is not None and not process.stdin.closed:
+                process.stdin.close()
+        except Exception:
+            pass
+
+    def terminate_process():
+        if process.poll() is not None:
+            return
+        try:
+            process.terminate()
+        except Exception:
+            pass
+        try:
+            process.wait(timeout=2.0)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+            try:
+                process.wait(timeout=2.0)
+            except Exception:
+                pass
+
+    drainer = threading.Thread(target=drain_stderr, daemon=True)
+    drainer.start()
     try:
-        for state in simulation:
+        for frame_index, state in enumerate(simulation):
+            if stop_event is not None and stop_event.is_set():
+                raise RetentionCancelled("🛑 Бурмалда остановлена пользователем.")
+            if time.monotonic() - started > timeout_seconds:
+                raise RuntimeError("FFmpeg не смог закодировать залипалку: "
+                                   "превышено допустимое время генерации.")
+            if process.poll() is not None:
+                drainer.join(timeout=2.0)
+                raise RuntimeError("FFmpeg не смог закодировать залипалку: " +
+                                   (stderr_text()[:400] or "процесс завершился раньше времени"))
             frame = _render_frame(state, width, height)
-            process.stdin.write(np.ascontiguousarray(frame).tobytes())
-        process.stdin.close()
-        error = process.stderr.read()
-        if process.wait() != 0:
+            try:
+                process.stdin.write(np.ascontiguousarray(frame).tobytes())
+            except (BrokenPipeError, OSError):
+                drainer.join(timeout=2.0)
+                raise RuntimeError("FFmpeg не смог закодировать залипалку: " +
+                                   (stderr_text()[:400] or "канал ввода закрыт"))
+            if progress_cb is not None and (
+                    frame_index == 0 or (frame_index + 1) % 24 == 0
+                    or frame_index + 1 == frames):
+                try:
+                    progress_cb(frame_index, frames)
+                except Exception:
+                    pass
+        close_stdin()
+        while process.poll() is None:
+            if stop_event is not None and stop_event.is_set():
+                raise RetentionCancelled("🛑 Бурмалда остановлена пользователем.")
+            if time.monotonic() - started > timeout_seconds:
+                raise RuntimeError("FFmpeg не смог закодировать залипалку: "
+                                   "превышено допустимое время генерации.")
+            time.sleep(0.02)
+        drainer.join(timeout=5.0)
+        if process.returncode != 0:
             raise RuntimeError("FFmpeg не смог закодировать залипалку: %s"
-                               % error.decode("utf-8", "replace").strip()[:400])
+                               % stderr_text()[:400])
+    except BaseException:
+        remove_partial()
+        raise
     finally:
+        close_stdin()
         if process.poll() is None:
-            process.kill()
-            process.wait()
+            terminate_process()
+        try:
+            drainer.join(timeout=5.0)
+        except Exception:
+            pass
+        try:
+            process.stderr.close()
+        except Exception:
+            pass
     return output_path

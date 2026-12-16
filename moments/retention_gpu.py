@@ -303,6 +303,57 @@ class RetentionGL:
         self._cd_key = None
         self._cd_tex = None
         self._cd_size = None
+        self._released = False
+
+    def release(self):
+        """Release every GL object and the standalone context (idempotent)."""
+        if getattr(self, "_released", False):
+            return
+        self._released = True
+        ctx = getattr(self, "ctx", None)
+        for texture in list(getattr(self, "_text_cache", {}).values()):
+            try:
+                texture.release()
+            except Exception:
+                pass
+        self._text_cache = {}
+        cd_tex = getattr(self, "_cd_tex", None)
+        if cd_tex is not None:
+            try:
+                cd_tex.release()
+            except Exception:
+                pass
+            self._cd_tex = None
+        for name in ("vao_circle", "vao_arc", "vao_tex", "vao_bright",
+                     "vao_blur", "vao_composite", "quad", "full_quad",
+                     "circle_prog", "arc_prog", "tex_prog", "poly_prog",
+                     "solid_prog", "bright_prog", "blur_prog",
+                     "composite_prog", "scene_fbo", "scene_tex",
+                     "bloom_fbo_a", "bloom_fbo_b", "bloom_a", "bloom_b",
+                     "final_fbo", "final_tex"):
+            obj = getattr(self, name, None)
+            if obj is None:
+                continue
+            try:
+                obj.release()
+            except Exception:
+                pass
+            try:
+                setattr(self, name, None)
+            except Exception:
+                pass
+        if ctx is not None:
+            try:
+                ctx.release()
+            except Exception:
+                pass
+            self.ctx = None
+
+    def __del__(self):
+        try:
+            self.release()
+        except Exception:
+            pass
 
     # -- low level ---------------------------------------------------------
 

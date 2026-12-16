@@ -159,6 +159,12 @@ class FeedAndHistoryTests(unittest.TestCase):
         self.root = os.path.join(self.temp, "output")
         self.enterContext(mock.patch.object(app, "CURRENT_DIR", self.temp))
 
+    def test_legacy_retention_layout_labels_still_load(self):
+        preset = app._normalise_preset({"layout_mode": "Кадр + залипалка (кольца)"})
+        self.assertEqual(preset["layout_mode"], app.LAYOUT_RETENTION_RINGS)
+        preset = app._normalise_preset({"layout_mode": "Вебка + залипалка (кольца)"})
+        self.assertEqual(preset["layout_mode"], app.LAYOUT_WEBCAM_RETENTION_RINGS)
+
     def test_feed_is_split_from_status_and_heartbeat_skips_cards(self):
         clip = dict(path=os.path.join(self.root, "a b.mp4"), score=80, index=1, duration=40, title="<x>")
         payload = app.create_clips_feed_html([clip], status="ok <script>bad</script><br>next")
