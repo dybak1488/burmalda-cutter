@@ -269,5 +269,95 @@ class ApplyScoresTests(unittest.TestCase):
         self.assertEqual(summary["ads"], 1)
 
 
+class OffsetValidationTests(unittest.TestCase):
+    def _verdict(self, **extra):
+        payload = {"score": 60, "is_ad": False, "title": "Момент"}
+        payload.update(extra)
+        return app._validate_verdict(payload)
+
+    def test_missing_offsets_default_to_zero(self):
+        verdict = self._verdict()
+        self.assertEqual(verdict["start_offset"], 0.0)
+        self.assertEqual(verdict["end_offset"], 0.0)
+
+    def test_signed_offsets_and_numeric_strings(self):
+        verdict = self._verdict(start_offset=-3, end_offset="2,5")
+        self.assertEqual(verdict["start_offset"], -3.0)
+        self.assertEqual(verdict["end_offset"], 2.5)
+
+    def test_offsets_are_clamped(self):
+        self.assertEqual(self._verdict(start_offset=42)["start_offset"], 15.0)
+        self.assertEqual(self._verdict(end_offset=-42)["end_offset"], -15.0)
+
+    def test_junk_offsets_become_zero(self):
+        for bad in ("мусор", None, True, False, [], {}, float("nan"), float("inf")):
+            with self.subTest(bad=bad):
+                verdict = self._verdict(start_offset=bad, end_offset=bad)
+                self.assertEqual(verdict["start_offset"], 0.0)
+                self.assertEqual(verdict["end_offset"], 0.0)
+
+    def test_offsets_do_not_relax_broken_score(self):
+        self.assertIsNone(app._validate_verdict({
+            "score": "abc", "is_ad": False, "title": "x",
+            "start_offset": 1.0, "end_offset": 2.0,
+        }))
+
+
+class ApplyOffsetsTests(unittest.TestCase):
+    def _candidate(self, start, end, start_offset=0.0, end_offset=0.0):
+        return {
+            "start": start,
+            "end": end,
+            "duration": end - start,
+            "llm": {"score": 70, "is_ad": False, "title": "T",
+                    "start_offset": start_offset, "end_offset": end_offset},
+        }
+
+    def test_negative_start_and_positive_end_expand_the_clip(self):
+        candidate = self._candidate(10.0, 20.0, start_offset=-2.0, end_offset=3.0)
+        app.apply_llm_offsets([candidate], [], 100.0, 12.0, 90.0)
+        self.assertAlmostEqual(candidate["start"], 8.0)
+        self.assertAlmostEqual(candidate["end"], 23.0)
+        self.assertAlmostEqual(candidate["duration"], 15.0)
+
+    def test_offsets_snap_to_word_boundaries(self):
+        words = [
+            {"start": 7.0, "end": 8.0},
+            {"start": 8.5, "end": 10.0},
+            {"start": 10.0, "end": 12.0},
+            {"start": 18.0, "end": 20.0},
+            {"start": 20.5, "end": 22.0},
+            {"start": 22.5, "end": 24.0},
+        ]
+        candidate = self._candidate(10.0, 20.0, start_offset=-2.0, end_offset=3.0)
+        app.apply_llm_offsets([candidate], words, 100.0, 12.0, 90.0)
+        self.assertAlmostEqual(candidate["start"], 8.0)
+        self.assertAlmostEqual(candidate["end"], 22.5)
+
+    def test_offsets_stay_inside_video(self):
+        candidate = self._candidate(2.0, 12.0, start_offset=-10.0, end_offset=50.0)
+        app.apply_llm_offsets([candidate], [], 30.0, 12.0, 90.0)
+        self.assertGreaterEqual(candidate["start"], 0.0)
+        self.assertLessEqual(candidate["end"], 30.0)
+
+    def test_clip_does_not_shrink_below_min_len(self):
+        candidate = self._candidate(10.0, 22.0, start_offset=5.0, end_offset=-5.0)
+        app.apply_llm_offsets([candidate], [], 100.0, 12.0, 90.0)
+        self.assertGreaterEqual(candidate["duration"], 12.0 - 1e-6)
+
+    def test_clip_is_capped_at_max_len_plus_offset(self):
+        candidate = self._candidate(10.0, 80.0, start_offset=-15.0, end_offset=15.0)
+        app.apply_llm_offsets([candidate], [], 200.0, 12.0, 60.0)
+        self.assertLessEqual(candidate["duration"], 60.0 + 15.0 + 1e-6)
+
+    def test_zero_or_broken_offsets_leave_candidate_untouched(self):
+        for offsets in ((0.0, 0.0), ("мусор", None), (float("nan"), float("inf"))):
+            with self.subTest(offsets=offsets):
+                candidate = self._candidate(10.0, 20.0, *offsets)
+                app.apply_llm_offsets([candidate], [], 100.0, 12.0, 90.0)
+                self.assertAlmostEqual(candidate["start"], 10.0)
+                self.assertAlmostEqual(candidate["end"], 20.0)
+
+
 if __name__ == "__main__":
     unittest.main()

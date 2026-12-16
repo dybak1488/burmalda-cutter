@@ -907,8 +907,14 @@ LLM_LOCAL_MAX_CANDIDATES = 16
 LLM_LOCAL_NUM_CTX = 4096
 LLM_LOCAL_NUM_PREDICT = 768
 # Prompt prefix is what burns CPU/VRAM at prefill, so local context windows are cut close to
-# the fragment; cloud models keep the full ±20 seconds they were tuned for.
+# the fragment. Cloud models have a much larger context, so they get a wider neighbour
+# window: more seconds of speech and up to ~400 characters on each side.
 LLM_LOCAL_CONTEXT_CHARS = 140
+LLM_CONTEXT_CHARS = LLM_LOCAL_CONTEXT_CHARS
+LLM_CLOUD_CONTEXT_CHARS = 400
+LLM_CLOUD_CONTEXT_SECONDS = 40.0
+# Optional boundary correction returned by the model for a candidate (seconds).
+LLM_MAX_OFFSET_SECONDS = 15.0
 LLM_RETRY_BATCH_SIZE = 2
 # Two empty answers in a row mean the provider is down: hammering it with the rest of the
 # shortlist only burns the budget, so the stage stops and math scoring takes over
@@ -957,6 +963,14 @@ score (0-100) — вирусность, только если is_ad = false:
 - скучный пересказ, вода, обрыв мысли — низкий балл.
 Если is_ad = true — score = 0.
 
+start_offset / end_offset (необязательно, секунды от -15.0 до +15.0, по умолчанию 0.0) —
+сдвиг границ клипа, если завязка или развязка момента выходит за пределы [target]:
+- start_offset: отрицательный — начать раньше (захватить завязку шутки/мысли из [before]),
+  положительный — начать позже (отрезать лишнее начало);
+- end_offset: положительный — закончить позже (развязка/реакция в [after]),
+  отрицательный — закончить раньше (отрезать хвост после панчлайна);
+- ставь 0.0, если границы уже точные; не сдвигай край больше чем на 15 секунд.
+
 ОСОБЫЙ СЛУЧАЙ: тег [экшен/аудио пик: звук +X%, движение +Y%] и features —
 объективная динамика относительно локального фона, не описание события. Речи может не быть.
 Ты не видишь видео: не выдумывай клатч, число убийств, камбэк или развязку.
@@ -964,7 +978,8 @@ score (0-100) — вирусность, только если is_ad = false:
 уверенность ограничена: оцени имеющиеся свидетельства, заголовок делай нейтральным.
 Шкала: 0-39 — пусто/скучно; 40-59 — неполный контекст; 60-74 — потенциально интересно;
 75-89 — ясный самостоятельный сильный момент; 90-100 — исключительный момент.
-Не меняй границы, не предлагай монтаж или подрезку. Профиль задаёт критерии, не факты.
+Границы меняй только через start_offset/end_offset, не предлагай монтаж или подрезку.
+Профиль задаёт критерии, не факты.
 
 title — цепляющий заголовок на русском, 3-6 слов, без кавычек и хэштегов.
 
@@ -1110,7 +1125,10 @@ def save_llm_verdict(model: str, text: str, verdict: dict, provider: str = "",
         payload = {"version": LLM_CACHE_VERSION,
                    "score": verdict["score"],
                    "is_ad": verdict["is_ad"],
-                   "title": verdict["title"]}
+                   "title": verdict["title"],
+                   # boundary shifts are part of the verdict: a cache hit must keep them
+                   "start_offset": _validated_offset(verdict.get("start_offset")),
+                   "end_offset": _validated_offset(verdict.get("end_offset"))}
         path = _llm_cache_path(model, text, provider, custom_rules, viral_hooks)
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False)
@@ -1342,7 +1360,7 @@ def call_llm_json(base_url: str, api_key: str, model: str, user_prompt: str,
     return None
 
 
-def _trim_llm_context(text, limit=LLM_LOCAL_CONTEXT_CHARS, keep="before"):
+def _trim_llm_context(text, limit=LLM_CONTEXT_CHARS, keep="before"):
     """Cuts a context window to `limit` characters, keeping the side next to the fragment."""
     text = " ".join((text or "").split())
     if len(text) <= limit:
@@ -1360,21 +1378,24 @@ def llm_shortlist_limit(local: bool) -> int:
 def _build_llm_prompt(items, local=False) -> str:
     """User part of the prompt: every candidate with [before] / [target] / [after].
 
-    A local model pays for every prompt token at prefill, so its context windows are cut to
-    LLM_LOCAL_CONTEXT_CHARS around the fragment. Cloud prompts stay exactly as before.
+    Local models pay for every prompt token at prefill, so their context windows are cut to
+    LLM_CONTEXT_CHARS around the fragment. Cloud models have a much larger context and get
+    a wider window (LLM_CLOUD_CONTEXT_CHARS) on each side.
     """
+    context_chars = LLM_CONTEXT_CHARS if local else LLM_CLOUD_CONTEXT_CHARS
+    context_seconds = LLM_CONTEXT_SECONDS if local else LLM_CLOUD_CONTEXT_SECONDS
     lines = [
-        "Фрагменты стрима. У каждого: время, [before] — контекст до (±20 секунд), "
-        "[target] — сам фрагмент, [after] — контекст после.",
+        "Фрагменты стрима. У каждого: время, [before] — контекст до (до %.0f секунд, до %d символов), "
+        "[target] — сам фрагмент, [after] — контекст после (до %.0f секунд, до %d символов)."
+        % (context_seconds, context_chars, context_seconds, context_chars),
         "Сначала проверь рекламу по правилам из системной инструкции, потом оцени вирусность.",
         "",
     ]
     for item in items:
         before = item.get("context_before") or ""
         after = item.get("context_after") or ""
-        if local:
-            before = _trim_llm_context(before, keep="before")
-            after = _trim_llm_context(after, keep="after")
+        before = _trim_llm_context(before, limit=context_chars, keep="before")
+        after = _trim_llm_context(after, limit=context_chars, keep="after")
         lines.append("[%d] %s (%.0f c)" % (item["id"], item["timecode"], item["duration"]))
         lines.append("[before] " + (before or "—"))
         lines.append("[target] " + item["text"])
@@ -1387,7 +1408,7 @@ def _build_llm_prompt(items, local=False) -> str:
         lines.append("[after] " + (after or "—"))
         lines.append("")
     lines.append('Ответь только JSON: {"items":[{"id":1,"score":0,"is_ad":false,'
-                 '"title":""}]}')
+                 '"title":"","start_offset":0.0,"end_offset":0.0}]}')
     return "\n".join(lines)
 
 
@@ -1491,6 +1512,24 @@ def _validated_score(value):
     return int(max(0.0, min(100.0, math.floor(number + 0.5))))
 
 
+def _validated_offset(value, limit: float = LLM_MAX_OFFSET_SECONDS) -> float:
+    """Signed boundary offset in seconds: 0.0 for junk, clamped to [-limit, +limit]."""
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    if isinstance(value, str):
+        try:
+            value = float(value.strip().replace(",", "."))
+        except ValueError:
+            return 0.0
+    if not isinstance(value, (int, float)):
+        return 0.0
+    number = float(value)
+    if math.isnan(number) or math.isinf(number):
+        return 0.0
+    number = max(-float(limit), min(float(limit), number))
+    return 0.0 if number == 0.0 else round(number, 2)
+
+
 def _clean_title(value, limit: int = 80) -> str:
     """Readable title: strings only, one line, no wrapping quotes, capped length."""
     if not isinstance(value, str):
@@ -1515,7 +1554,9 @@ def _validate_verdict(payload):
     if score is None:
         return None
     return {"score": 0 if is_ad else score, "is_ad": is_ad,
-            "title": _clean_title(payload.get("title"))}
+            "title": _clean_title(payload.get("title")),
+            "start_offset": _validated_offset(payload.get("start_offset")),
+            "end_offset": _validated_offset(payload.get("end_offset"))}
 
 
 def _entry_id(entry):
@@ -1529,6 +1570,103 @@ def _entry_id(entry):
         return int(raw)
     except (TypeError, ValueError):
         return None
+
+
+def _apply_candidate_offsets(candidate, verdict, words, lowest, highest, min_len, max_len):
+    """Apply one verdict's signed offsets to a candidate, safely snapping to words.
+
+    Offsets are seconds added to the corresponding edge: negative start_offset expands
+    the clip earlier, positive end_offset extends it later. The result stays inside
+    [lowest, highest], snaps to word boundaries when a transcript is available, keeps at
+    least min_len seconds and caps the duration at max_len + LLM_MAX_OFFSET_SECONDS.
+    """
+    try:
+        start = float(candidate["start"])
+        end = float(candidate["end"])
+    except (KeyError, TypeError, ValueError):
+        return candidate
+    start_offset = _validated_offset(verdict.get("start_offset"))
+    end_offset = _validated_offset(verdict.get("end_offset"))
+    if start_offset == 0.0 and end_offset == 0.0:
+        return candidate
+
+    try:
+        lowest = max(0.0, float(lowest))
+        highest = max(lowest, float(highest))
+        min_len = max(0.0, float(min_len))
+        max_allowed = max(min_len, float(max_len) + LLM_MAX_OFFSET_SECONDS)
+    except (TypeError, ValueError):
+        return candidate
+    original_duration = end - start
+    if original_duration <= 0.0:
+        return candidate
+
+    new_start = start + start_offset
+    new_end = end + end_offset
+    new_duration = new_end - new_start
+    # If trimming would make the clip shorter than min_len, scale the requested shifts
+    # down proportionally so the original slack is kept instead of producing a stub.
+    if new_duration < min_len and original_duration > min_len and new_duration < original_duration:
+        scale = (original_duration - min_len) / (original_duration - new_duration)
+        start_offset *= scale
+        end_offset *= scale
+        new_start = start + start_offset
+        new_end = end + end_offset
+
+    new_start = max(lowest, min(highest, new_start))
+    new_end = max(lowest, min(highest, new_end))
+    if new_end <= new_start:
+        return candidate
+
+    snapped_start = _word_safe_start(words, new_start, lowest, new_end)
+    snapped_end = _word_safe_end(words, new_end, max(lowest, snapped_start), highest)
+    if snapped_end <= snapped_start:
+        snapped_start, snapped_end = new_start, new_end
+
+    if snapped_end - snapped_start < min_len:
+        target_end = min(highest, snapped_start + min_len)
+        expanded_end = _word_safe_end(words, target_end, snapped_start, highest)
+        if expanded_end - snapped_start >= min_len:
+            snapped_end = expanded_end
+        else:
+            snapped_end = target_end
+        if snapped_end - snapped_start < min_len:
+            target_start = max(lowest, snapped_end - min_len)
+            expanded_start = _word_safe_start(words, target_start, lowest, snapped_end)
+            if snapped_end - expanded_start >= min_len:
+                snapped_start = expanded_start
+            else:
+                snapped_start = target_start
+
+    if snapped_end - snapped_start > max_allowed:
+        target_end = min(highest, snapped_start + max_allowed)
+        shortened_end = _word_safe_end(words, target_end, snapped_start, target_end)
+        if shortened_end > snapped_start and shortened_end - snapped_start >= min_len:
+            snapped_end = shortened_end
+        else:
+            snapped_end = target_end
+
+    if snapped_end <= snapped_start:
+        return candidate
+    candidate["start"] = round(snapped_start, 3)
+    candidate["end"] = round(snapped_end, 3)
+    candidate["duration"] = round(snapped_end - snapped_start, 3)
+    return candidate
+
+
+def apply_llm_offsets(candidates, words, total_duration, min_len, max_len, lowest=0.0):
+    """Apply start_offset/end_offset from each candidate's LLM verdict, in place."""
+    try:
+        lowest = max(0.0, float(lowest or 0.0))
+        highest = max(lowest, float(total_duration))
+    except (TypeError, ValueError):
+        return candidates
+    for candidate in candidates:
+        verdict = candidate.get("llm")
+        if isinstance(verdict, dict):
+            _apply_candidate_offsets(candidate, verdict, words, lowest, highest,
+                                     min_len, max_len)
+    return candidates
 
 
 def apply_llm_scores(settings: dict, candidates, status_cb=None) -> dict:
@@ -2756,7 +2894,8 @@ def _speech_context(segments, edge: float, direction: int,
 
 
 def find_action_peaks(words, segments, rms_per_sec, visual_motion_per_sec, target_len=40,
-                      range_min=0.0, range_max=None, time_offset=0.0):
+                      range_min=0.0, range_max=None, time_offset=0.0,
+                      context_seconds=LLM_CONTEXT_SECONDS):
     """Highlights found by sound and motion peaks instead of words.
 
     rms_per_sec and visual_motion_per_sec are per-second curves indexed from the start of
@@ -2853,8 +2992,8 @@ def find_action_peaks(words, segments, rms_per_sec, visual_motion_per_sec, targe
         motion_pct = max(0, motion_pct)
 
         speech = _speech_text(words, start, end)
-        context_before = _speech_context(segments, start, -1)
-        context_after = _speech_context(segments, end, 1)
+        context_before = _speech_context(segments, start, -1, context_seconds)
+        context_after = _speech_context(segments, end, 1, context_seconds)
         candidates.append({
             "start": round(start, 3),
             "end": round(end, 3),
@@ -5394,6 +5533,7 @@ def process_video(
         progress(0.6, desc="Поиск сочных моментов...")
         range_min_limit = r_start if has_manual_range else 0.0
         range_max_limit = effective_duration
+        llm_context_seconds = LLM_CONTEXT_SECONDS
 
         def action_clips():
             return find_action_peaks(
@@ -5404,7 +5544,8 @@ def process_video(
                 target_len=target_length,
                 range_min=range_min_limit,
                 range_max=range_max_limit,
-                time_offset=extract_start
+                time_offset=extract_start,
+                context_seconds=llm_context_seconds
             )
 
         def clip_limit_value():
@@ -5457,6 +5598,8 @@ def process_video(
         api_key = llm_api_key(provider_name, llm_key_input)
         llm_label = "%s / %s" % (provider_name.split(" — ")[0], model)
         local_endpoint = _is_local_endpoint(base_url)
+        llm_context_seconds = (LLM_CONTEXT_SECONDS if local_endpoint
+                               else LLM_CLOUD_CONTEXT_SECONDS)
 
         if use_llm and not api_key and not local_endpoint:
             llm_status = ("⚠️ LLM-отбор включён, но нет API-ключа для «%s» — "
@@ -5469,7 +5612,7 @@ def process_video(
                           else LLM_CLOUD_BUDGET_SECONDS)
             yield emit_step(3, "🤖", "LLM-отбор лучших моментов (%s)" % llm_label,
                             "Кандидатов: %d, бюджет этапа %d с. Модель оценивает вирусность, "
-                            "не меняет границы клипов и отсеивает рекламу."
+                            "может корректировать границы клипов и отсеивает рекламу."
                             % (llm_shortlist_limit(local_endpoint), llm_budget), 62)
             progress(0.62, desc="LLM-отбор моментов (%s)..." % llm_label)
             sentence_clips = find_sentence_clips(
@@ -5478,7 +5621,8 @@ def process_video(
                 target_len=target_length,
                 range_min=range_min_limit,
                 range_max=range_max_limit,
-                time_offset=extract_start
+                time_offset=extract_start,
+                context_seconds=llm_context_seconds
             )
             for cand in sentence_clips:
                 cand["score"] = score_clip_candidate(
@@ -5542,8 +5686,18 @@ def process_video(
                 clips_meta = [c for c in clips_meta if c["score"] >= juicy_threshold]
                 clips_meta.sort(key=lambda c: c["score"], reverse=True)
 
+                # LLM may shift clip edges to catch a lead-in in [before] or a punchline
+                # in [after]. Snap the shifted bounds to words, keep them inside the video
+                # and preserve sane length before the overlap check below.
+                offset_min_len = max(12.0, float(target_length) - 10.0)
+                offset_max_len = min(90.0, float(target_length) + 15.0)
+                apply_llm_offsets(clips_meta, words, effective_duration,
+                                  offset_min_len, offset_max_len,
+                                  lowest=range_min_limit)
+
                 # sentence windows start on every segment, so the best picks often overlap:
-                # keep the highest-scoring ones and skip anything that intersects them
+                # keep the highest-scoring ones and skip anything that intersects them.
+                # This runs after offsets, so two shifted neighbours cannot overlap either.
                 try:
                     clip_limit = int(max_clips or 0)
                 except (TypeError, ValueError):
@@ -5558,6 +5712,13 @@ def process_video(
                     picked.append(cand)
                 clips_meta = picked
                 clips_meta.sort(key=lambda c: c["start"])
+                # Final safety pass after sorting: shifted neighbours must never overlap.
+                safe_clips = []
+                for cand in clips_meta:
+                    if safe_clips and cand["start"] < safe_clips[-1]["end"]:
+                        continue
+                    safe_clips.append(cand)
+                clips_meta = safe_clips
                 for cand in clips_meta:
                     cand.pop("llm", None)
 

@@ -123,7 +123,8 @@ class LlmCacheKeyTests(unittest.TestCase):
         model, provider = "test-model", "https://example.invalid/v1"
         path = app._llm_cache_path(model, text, provider)
         try:
-            verdict = {"score": 42, "is_ad": False, "title": "Привет"}
+            verdict = {"score": 42, "is_ad": False, "title": "Привет",
+                       "start_offset": -2.5, "end_offset": 1.5}
             app.save_llm_verdict(model, text, verdict, provider=provider)
             self.assertEqual(app.load_llm_verdict(model, text, provider), verdict)
         finally:
@@ -142,7 +143,8 @@ class LlmCacheKeyTests(unittest.TestCase):
                            "title": "Старый", "trim_start_offset": 3.0,
                            "trim_end_offset": 1.0}, handle)
             loaded = app.load_llm_verdict(model, text, provider)
-            self.assertEqual(loaded, {"score": 55, "is_ad": False, "title": "Старый"})
+            self.assertEqual(loaded, {"score": 55, "is_ad": False, "title": "Старый",
+                                      "start_offset": 0.0, "end_offset": 0.0})
         finally:
             if os.path.isfile(path):
                 os.remove(path)
