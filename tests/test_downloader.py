@@ -143,6 +143,29 @@ class DownloadTests(DownloaderTestCase):
             with self.assertRaisesRegex(RuntimeError, "yt-dlp не установлен"):
                 downloader.download_media("https://youtu.be/abc123", self.temp)
 
+    def test_capture_seconds_sets_download_ranges(self):
+        downloader.download_media("https://www.twitch.tv/somechannel", self.temp,
+                                  capture_seconds=120)
+        options = FakeYoutubeDL.instances[0].options
+        self.assertIn("download_ranges", options)
+        ranges = options["download_ranges"]({"id": "abc123"}, FakeYoutubeDL.instances[0])
+        self.assertEqual(ranges, [{"start_time": 0.0, "end_time": 120.0}])
+
+    def test_non_positive_capture_seconds_is_ignored(self):
+        downloader.download_media("https://www.twitch.tv/somechannel", self.temp,
+                                  capture_seconds=0)
+        self.assertNotIn("download_ranges", FakeYoutubeDL.instances[0].options)
+
+    def test_reuse_cached_false_ignores_existing_file(self):
+        cached = os.path.join(self.temp, "abc123.mp4")
+        with open(cached, "wb") as handle:
+            handle.write(b"old")
+        path = downloader.download_media("https://youtu.be/abc123", self.temp,
+                                         reuse_cached=False)
+        self.assertEqual(path, os.path.abspath(cached))
+        self.assertEqual(FakeYoutubeDL.instances[0].download_calls, 1)
+        self.assertEqual(os.path.getsize(path), len(b"video-bytes"))
+
 
 class CancellationTests(DownloaderTestCase):
     def test_preset_stop_event_aborts_before_network(self):

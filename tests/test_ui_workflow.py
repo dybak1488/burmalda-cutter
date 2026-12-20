@@ -255,7 +255,7 @@ class WiringTests(unittest.TestCase):
         functions = list(app.demo.fns.values())
         process = next(fn for fn in functions if fn.fn is app.process_video)
         splitter = next(fn for fn in functions if fn.fn is app.split_pipeline_payload)
-        self.assertEqual(len(process.inputs), 29)
+        self.assertEqual(len(process.inputs), 32)
         self.assertEqual(len(process.outputs), 2)
         self.assertIs(process.outputs[0], splitter.inputs[0])
         self.assertEqual(len(splitter.outputs), 2)
@@ -268,7 +268,8 @@ class WiringTests(unittest.TestCase):
 
     def test_existing_three_tabs_and_labels_survive(self):
         tabs = [block.label for block in app.demo.blocks.values() if type(block).__name__ == "Tab"]
-        self.assertEqual(tabs, ["🎥 Кадр и вебка", "💬 Субтитры и нарезка", "🤖 Нейросеть (LLM)"])
+        self.assertEqual(tabs, ["🎥 Кадр и вебка", "💬 Субтитры и нарезка", "🤖 Нейросеть (LLM)",
+                               "🚜 Ферма каналов"])
         for label in ("Предпросмотр рамки вебки", "Пресет настроек", "Имя пресета"):
             self.assertIn(label, labels())
 

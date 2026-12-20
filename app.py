@@ -24,8 +24,10 @@ import urllib.parse
 import urllib.request
 import numpy as np
 from bisect import bisect_left, bisect_right
+from collections import deque
 from moments.scoring import CandidateScorer, PROFILES, DEFAULT_PROFILE
-from moments import output_history, editing, downloader
+from moments import output_history, editing, downloader, farm, telegram_sender
+from moments.telegram_sender import send_clip_to_telegram
 from moments.retention import (
     DEFAULT_RETENTION_STYLE,
     RETENTION_STYLES,
@@ -56,6 +58,14 @@ CACHE_DIR = os.path.join(CURRENT_DIR, ".cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 # VODs fetched by the URL downloader live here; the path is filled into the source field.
 DOWNLOADS_DIR = os.path.join(CURRENT_DIR, "downloads")
+# User-supplied footage for the retention panel; videos placed here are picked at random.
+RETENTION_BG_DIR = os.path.join(CURRENT_DIR, "retention_bg")
+RETENTION_BG_EXTENSIONS = (".mp4", ".mkv", ".webm", ".mov")
+RETENTION_BG_STYLE = "Видео из папки retention_bg/"
+try:
+    os.makedirs(RETENTION_BG_DIR, exist_ok=True)
+except OSError:
+    pass
 # Bump when the stored analysis schema or the analysis pipeline changes: stale entries are
 # then ignored instead of being mixed with fresh results.
 CACHE_VERSION = 2
@@ -316,6 +326,7 @@ def prepare_workflow_options(review_enabled, dictionary_text, custom_rules="",
 
 
 _RUN_CONTEXT = contextvars.ContextVar("processing_run", default=None)
+_FARM_RUN_OPTIONS = contextvars.ContextVar("farm_run_options", default=None)
 _ACTIVE_RUN = None
 _RUN_LOCK = threading.Lock()
 
@@ -325,16 +336,27 @@ class ProcessingRun:
         self.cancelled = threading.Event()
         self.workers = []
         self.temp_dirs = []
-        self.profile = _request_content_profile()
-        self.scorer = None
-        self.session = _request_session()
-        with _WORKFLOW_LOCK:
-            options = _WORKFLOW_OPTIONS.get(self.session, {})
-            self.review = options.get("review", False)
-            self.rules = dict(options.get("rules", {}))
-            self.custom_rules = str(options.get("custom_rules", "") or "")
-            self.viral_hooks = bool(options.get("viral_hooks", False))
-            self.post_template = str(options.get("post_template", "") or "")
+        farm_options = _FARM_RUN_OPTIONS.get()
+        if isinstance(farm_options, dict):
+            self.profile = farm_options.get("profile", DEFAULT_PROFILE)
+            self.scorer = None
+            self.session = None
+            self.review = bool(farm_options.get("review", False))
+            self.rules = dict(farm_options.get("rules", {}) or {})
+            self.custom_rules = str(farm_options.get("custom_rules", "") or "")
+            self.viral_hooks = bool(farm_options.get("viral_hooks", False))
+            self.post_template = str(farm_options.get("post_template", "") or "")
+        else:
+            self.profile = _request_content_profile()
+            self.scorer = None
+            self.session = _request_session()
+            with _WORKFLOW_LOCK:
+                options = _WORKFLOW_OPTIONS.get(self.session, {})
+                self.review = options.get("review", False)
+                self.rules = dict(options.get("rules", {}))
+                self.custom_rules = str(options.get("custom_rules", "") or "")
+                self.viral_hooks = bool(options.get("viral_hooks", False))
+                self.post_template = str(options.get("post_template", "") or "")
 
     def finish(self):
         self.cancelled.set()
@@ -3508,6 +3530,97 @@ def probe_video_duration(path: str):
     return _probe_media(path, key)[2]
 
 
+class RetentionFootage(tuple):
+    """(path, offset, loop) footage pick; supports tuple, attribute and key access."""
+
+    def __new__(cls, path, offset, loop):
+        return super().__new__(cls, (str(path), float(offset), bool(loop)))
+
+    @property
+    def path(self):
+        return self[0]
+
+    @property
+    def offset(self):
+        return self[1]
+
+    @property
+    def loop(self):
+        return self[2]
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            if key not in ("path", "offset", "loop"):
+                raise KeyError(key)
+            return getattr(self, key)
+        return super().__getitem__(key)
+
+
+def _retention_bg_files():
+    """Video files available in retention_bg/, sorted for reproducible tests."""
+    folder = RETENTION_BG_DIR
+    try:
+        entries = os.listdir(folder)
+    except OSError:
+        return []
+    files = []
+    for name in entries:
+        if os.path.splitext(name)[1].lower() not in RETENTION_BG_EXTENSIONS:
+            continue
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            files.append(path)
+    files.sort()
+    return files
+
+
+def _pick_retention_footage(clip_duration: float):
+    """Pick a random retention_bg video and a start offset covering clip_duration.
+
+    Returns RetentionFootage(path, offset, loop) or None when the folder has no video
+    files. If the footage is shorter than the clip, offset is 0 and loop is True so the
+    renderer can feed it with ``-stream_loop -1``.
+    """
+    files = _retention_bg_files()
+    if not files:
+        return None
+    path = random.choice(files)
+    try:
+        raw_duration = probe_video_duration(path)
+        duration = float(raw_duration) if raw_duration is not None else 0.0
+    except (TypeError, ValueError):
+        duration = 0.0
+    except Exception:
+        duration = 0.0
+    try:
+        wanted = max(0.0, float(clip_duration or 0.0))
+    except (TypeError, ValueError):
+        wanted = 0.0
+    if duration <= 0:
+        return RetentionFootage(path, 0.0, True)
+    if duration >= wanted:
+        room = max(0.0, duration - wanted)
+        offset = random.uniform(0.0, room) if room > 0 else 0.0
+        return RetentionFootage(path, offset, False)
+    return RetentionFootage(path, 0.0, True)
+
+
+def _footage_parts(footage):
+    """Normalize a footage pick (from _pick_retention_footage or a test double)."""
+    if isinstance(footage, str):
+        return footage, 0.0, False
+    if isinstance(footage, dict):
+        return (str(footage.get("path") or ""),
+                float(footage.get("offset") or 0.0),
+                bool(footage.get("loop")))
+    if hasattr(footage, "path"):
+        return (str(footage.path),
+                float(getattr(footage, "offset", 0.0) or 0.0),
+                bool(getattr(footage, "loop", False)))
+    path, offset, loop = footage
+    return str(path), float(offset or 0.0), bool(loop)
+
+
 def webcam_preview_geometry(src_size, clip_format="9:16", webcam_pos="Верхний левый угол",
                             webcam_height_pct=30.0, webcam_zoom=1.35,
                             webcam_offset_x=0.0, webcam_offset_y=0.0, face=None):
@@ -3922,11 +4035,17 @@ def redraw_preview(cache, clip_format="9:16", layout_mode="Обычный кро
     elif center_blur:
         notes.append("16:9 (блюр): кадр по центру, фон размыт, низ — под субтитры")
     elif webcam_retention:
+        style_label = (RETENTION_BG_STYLE
+                       if str(retention_style or "").strip() == RETENTION_BG_STYLE
+                       else RETENTION_STYLES[retention_style_key(retention_style)])
         notes.append("вебка + залипалка «%s»: вебка сверху, панель снизу; субтитры — в верхней зоне"
-                     % RETENTION_STYLES[retention_style_key(retention_style)])
+                     % style_label)
     elif retention:
+        style_label = (RETENTION_BG_STYLE
+                       if str(retention_style or "").strip() == RETENTION_BG_STYLE
+                       else RETENTION_STYLES[retention_style_key(retention_style)])
         notes.append("залипалка «%s»: игра сверху, панель снизу; субтитры — в верхней зоне"
-                     % RETENTION_STYLES[retention_style_key(retention_style)])
+                     % style_label)
     else:
         notes.append("вебка сверху отключена для этой компоновки/кадра")
     if webcam_face_center and face is None:
@@ -4028,7 +4147,7 @@ def _normalise_preset(values) -> dict:
         "webcam_pos": {"Верхний левый угол", "Верхний правый угол", "Нижний левый угол",
                        "Нижний правый угол", "По центру слева", "По центру справа"},
         "subtitle_style": set(SUBTITLE_PRESETS),
-        "retention_style": set(RETENTION_STYLES.values()),
+        "retention_style": set(RETENTION_STYLES.values()) | {RETENTION_BG_STYLE},
     }
     bounds = {"webcam_height_pct": (20, 40), "webcam_zoom": (1., 2.2),
               "webcam_offset_x": (0, 100), "webcam_offset_y": (0, 100),
@@ -4458,14 +4577,16 @@ def render_review_selection(selected, clip_format, crop_offset, layout_mode, web
                             webcam_offset_y, subtitle_style, subtitle_font_size, margin_v,
                             dictionary_text, profile_label, uniquify=False, burn_hook_title=False,
                             viral_hooks=False, custom_rules="", post_template="",
-                            retention_style=None, request: gr.Request = None):
+                            retention_style=None, tg_enabled=False, tg_bot_token="",
+                            tg_chat_id="", request: gr.Request = None):
     try:
         session = _review_session(request)
         settings = snapshot_render_settings(
             clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
             webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
             subtitle_font_size, margin_v, dictionary_text, profile_label, uniquify,
-            burn_hook_title, viral_hooks, custom_rules, post_template, retention_style)
+            burn_hook_title, viral_hooks, custom_rules, post_template, retention_style,
+            tg_enabled, tg_bot_token, tg_chat_id)
         job = _REVIEW_JOBS.get(session)
     except ValueError as error:
         yield "⚠️ " + html.escape(str(error)), []
@@ -4552,14 +4673,16 @@ def rerender_history_clip(clip_format, crop_offset, layout_mode, webcam_pos, web
                           subtitle_style, subtitle_font_size, margin_v, dictionary_text,
                           profile_label, uniquify=False, burn_hook_title=False,
                           viral_hooks=False, custom_rules="", post_template="",
-                          retention_style=None, request: gr.Request = None):
+                          retention_style=None, tg_enabled=False, tg_bot_token="",
+                          tg_chat_id="", request: gr.Request = None):
     try:
         session = _review_session(request)
         settings = snapshot_render_settings(
             clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
             webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
             subtitle_font_size, margin_v, dictionary_text, profile_label, uniquify,
-            burn_hook_title, viral_hooks, custom_rules, post_template, retention_style)
+            burn_hook_title, viral_hooks, custom_rules, post_template, retention_style,
+            tg_enabled, tg_bot_token, tg_chat_id)
         _HISTORY_JOBS.get(session)
     except ValueError as error:
         yield "⚠️ %s Сначала нажмите «Загрузить для правки»." % html.escape(str(error)), []
@@ -4906,14 +5029,15 @@ def render_clip_ffmpeg(
 
     if retention_layout or webcam_retention_layout:
         # The top ~62% keeps the stream (or the streamer webcam) with subtitles already
-        # burned in; the lower strip is a procedural retention game, so it never repeats.
+        # burned in; the lower strip is a procedural retention game (or random footage
+        # from retention_bg/ when that style is selected).
         main_h, ret_h = retention_split_height(target_h)
+        clip_duration = max(0.0, end_t - start_t)
+        footage_style = str(retention_style or "").strip() == RETENTION_BG_STYLE
+        footage = _pick_retention_footage(clip_duration) if footage_style else None
         ret_mp4 = None
         try:
             retention_dir = temp_dir or (os.path.dirname(ass_path) or None)
-            fd, ret_mp4 = tempfile.mkstemp(prefix="bc_retention_", suffix=".mp4",
-                                           dir=retention_dir)
-            os.close(fd)
             retention_share = 0.2
             retention_fps_value = max(1, int(retention_fps or 30))
 
@@ -4935,11 +5059,31 @@ def render_clip_ffmpeg(
                 except Exception:
                     pass
 
-            render_rings_retention(ret_mp4, target_w, ret_h, end_t - start_t,
-                                   fps=retention_fps_value, ffmpeg_bin=FFMPEG_BIN,
-                                   style=retention_style_key(retention_style),
-                                   stop_event=STOP_EVENT,
-                                   progress_cb=retention_progress)
+            if footage is not None:
+                footage_path, footage_offset, footage_loop = _footage_parts(footage)
+                bottom = (f"[1:v]scale={target_w}:{ret_h}:force_original_aspect_ratio=increase,"
+                          f"crop={target_w}:{ret_h},setsar=1,"
+                          f"trim=duration={clip_duration:.3f},"
+                          f"setpts=PTS-STARTPTS[bot]")
+                footage_args = []
+                if footage_loop:
+                    footage_args += ["-stream_loop", "-1"]
+                footage_args += ["-an", "-ss", f"{footage_offset:.3f}",
+                                 "-i", footage_path]
+            else:
+                fd, ret_mp4 = tempfile.mkstemp(prefix="bc_retention_", suffix=".mp4",
+                                               dir=retention_dir)
+                os.close(fd)
+                procedural_style = ("rings" if footage_style
+                                    else retention_style_key(retention_style))
+                render_rings_retention(ret_mp4, target_w, ret_h, end_t - start_t,
+                                       fps=retention_fps_value, ffmpeg_bin=FFMPEG_BIN,
+                                       style=procedural_style,
+                                       stop_event=STOP_EVENT,
+                                       progress_cb=retention_progress)
+                bottom = (f"[1:v]scale={target_w}:{ret_h}:force_original_aspect_ratio=increase,"
+                          f"crop={target_w}:{ret_h},setsar=1[bot]")
+                footage_args = ["-i", ret_mp4]
             pad_top = (f"pad={target_w}:{main_h + SEPARATOR_HEIGHT}:0:0:"
                        f"color={SEPARATOR_COLOR},subtitles='{escaped_ass}'[top]")
             if webcam_retention_layout:
@@ -4954,8 +5098,6 @@ def render_clip_ffmpeg(
                        f":x='{x_expr}':y='(ih-oh)/2',scale={target_w}:{main_h},setsar=1,"
                        f"{pad_top}")
                 top_chain = None
-            bottom = (f"[1:v]scale={target_w}:{ret_h}:force_original_aspect_ratio=increase,"
-                      f"crop={target_w}:{ret_h},setsar=1[bot]")
             # jitter the finished stack so the game and the rings stay in sync
             stack = f"[top][bot]vstack=inputs=2,setsar=1{uniq_suffix}[v]"
             if top_chain:
@@ -4968,7 +5110,7 @@ def render_clip_ffmpeg(
                 "-ss", f"{start_t:.3f}",
                 "-to", f"{end_t:.3f}",
                 "-i", video_path,
-                "-i", ret_mp4,
+            ] + footage_args + [
                 "-filter_complex", filter_complex_str,
                 "-map", "[v]",
                 "-map", "0:a:0?",
@@ -5191,7 +5333,8 @@ def snapshot_render_settings(clip_format, crop_offset, layout_mode, webcam_pos, 
                              webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
                              subtitle_style, subtitle_font_size, margin_v, dictionary_text, profile_label,
                              uniquify=False, burn_hook_title=False, viral_hooks=False,
-                             custom_rules="", post_template="", retention_style=None):
+                             custom_rules="", post_template="", retention_style=None,
+                             tg_enabled=False, tg_bot_token="", tg_chat_id=""):
     settings = _normalise_preset(dict(zip(PRESET_FIELDS, [
         clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
         webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size,
@@ -5202,6 +5345,9 @@ def snapshot_render_settings(clip_format, crop_offset, layout_mode, webcam_pos, 
     settings["profile"] = CONTENT_PROFILE_LABELS.get(profile_label, DEFAULT_PROFILE)
     settings["custom_rules"] = str(custom_rules or "").strip()
     settings["post_template"] = str(post_template or "")
+    settings["tg_enabled"] = bool(tg_enabled)
+    settings["tg_bot_token"] = str(tg_bot_token or "").strip()
+    settings["tg_chat_id"] = str(tg_chat_id or "").strip()
     return settings
 
 
@@ -5282,11 +5428,26 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
                         handle.write(post_text + "\n")
                 except OSError:
                     pass                     # the MP4 is already rendered; the post is optional
+            telegram_note = ""
+            if settings.get("tg_enabled"):
+                token, chat_id = telegram_sender.resolve_credentials(
+                    settings.get("tg_bot_token", ""), settings.get("tg_chat_id", ""))
+                if token and chat_id:
+                    try:
+                        sent, tg_message = send_clip_to_telegram(
+                            output, post_text, token, chat_id)
+                    except Exception as error:
+                        sent, tg_message = False, "ошибка отправки: %s" % error
+                    telegram_note = ("📨 Telegram: %s" if sent else "⚠️ Telegram: %s") % tg_message
+                    status += " " + html.escape(telegram_note)
+                else:
+                    telegram_note = "⚠️ Telegram: не заданы токен бота или Chat ID."
+                    status += " " + html.escape(telegram_note)
             result = dict(path=output, score=clip["score"], index=index,
                           duration=round(clip["end"] - clip["start"], 1), title=clip.get("title", ""),
                           start=clip["start"], end=clip["end"], format=clip_format,
                           mode=job["mode"], profile=settings.get("profile", job["profile"]),
-                          post_text=post_text)
+                          post_text=post_text, telegram=telegram_note)
             results.append(result)
             try:
                 if os.path.isfile(output) and job.get("fingerprint"):
@@ -5343,6 +5504,9 @@ def process_video(
     burn_hook_title=False,
     viral_hooks=False,
     retention_style=PRESET_FALLBACKS["retention_style"],
+    tg_enabled=False,
+    tg_bot_token="",
+    tg_chat_id="",
     progress=gr.Progress()
 ):
     """Main pipeline handling video processing step by step with optional manual time range restriction.
@@ -5373,6 +5537,9 @@ def process_video(
     uniquify = bool(uniquify)
     burn_hook_title = bool(burn_hook_title)
     viral_hooks = bool(viral_hooks)
+    tg_enabled = bool(tg_enabled)
+    tg_bot_token = str(tg_bot_token or "").strip()
+    tg_chat_id = str(tg_chat_id or "").strip()
 
     STOP_EVENT.clear()
 
@@ -5799,6 +5966,9 @@ def process_video(
         settings["profile"] = getattr(run, "profile", DEFAULT_PROFILE)
         settings["custom_rules"] = getattr(run, "custom_rules", "")
         settings["post_template"] = getattr(run, "post_template", "")
+        settings["tg_enabled"] = tg_enabled
+        settings["tg_bot_token"] = tg_bot_token
+        settings["tg_chat_id"] = tg_chat_id
         job = dict(source=raw_path, working_video=working_video, temp_dir=temp_dir, words=words,
                    fingerprint=fingerprint, minimum=range_min_limit, maximum=effective_duration,
                    clips=[dict(clip) for clip in clips_meta], settings=settings,
@@ -5899,6 +6069,8 @@ def create_clips_feed_html(clips, clip_format: str = "9:16", status: str = ""):
         copy_source = (str(clip.get("post_text") or "").strip()
                        or str(clip.get("title") or "").strip())
         post_html = _post_copy_block(copy_source)
+        tg_note = str(clip.get("telegram") or "").strip()
+        tg_html = ('<div class="bc-clip-tg">%s</div>' % html.escape(tg_note)) if tg_note else ""
         cards_html.append(f"""
         <article class="bc-clip-card" data-clip-id="{card_id}">
             <header class="bc-clip-head">
@@ -5913,7 +6085,7 @@ def create_clips_feed_html(clips, clip_format: str = "9:16", status: str = ""):
             </header>
             <div class="bc-video-shell">
                 <video src="{rel_path}" preload="none" controls style="{v_style} width: auto; border-radius: 12px;"></video>
-            </div>{post_html}
+            </div>{post_html}{tg_html}
             <footer class="bc-clip-foot">
                 {mode_html}
                 <a class="bc-download" href="{rel_path}" download="{filename}">📥 Скачать MP4</a>
@@ -6123,6 +6295,412 @@ def download_from_url(url, quality):
                 return
     finally:
         run.finish()
+
+
+FARM_STATE_PATH = os.path.join(CACHE_DIR, "farm_state.json")
+
+
+class _FarmProgress:
+    """No-op Gradio Progress stand-in for headless farm pipeline runs."""
+
+    def __call__(self, *args, **kwargs):
+        return None
+
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: None
+
+
+FARM_PROCESS_DEFAULTS = {
+    "juicy_threshold": 75,
+    "target_length": 40,
+    "margin_v": 420,
+    "max_clips": 0,
+    "range_start_input": "",
+    "range_end_input": "",
+    "clip_format": "9:16",
+    "crop_offset": "Авто-трекинг",
+    "layout_mode": LAYOUT_PLAIN,
+    "webcam_pos": "Верхний левый угол",
+    "webcam_height_pct": 30,
+    "webcam_zoom": 1.35,
+    "webcam_offset_x": 0,
+    "webcam_offset_y": 0,
+    "webcam_face_center": False,
+    "subtitle_style": DEFAULT_SUBTITLE_STYLE,
+    "subtitle_font_size": 68,
+    "whisper_language": DEFAULT_WHISPER_LANGUAGE,
+    "use_llm": False,
+    "llm_provider": DEFAULT_LLM_PROVIDER,
+    "llm_model": LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["model"],
+    "llm_base_url": LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["base_url"],
+    "llm_key_input": "",
+    "uniquify": False,
+    "burn_hook_title": False,
+    "viral_hooks": False,
+    "retention_style": PRESET_FALLBACKS["retention_style"],
+    "tg_enabled": False,
+    "tg_bot_token": "",
+    "tg_chat_id": "",
+}
+
+
+def farm_process_kwargs(video_path, options):
+    """Keyword arguments for process_video built from a farm options dict."""
+    options = options if isinstance(options, dict) else {}
+    kwargs = {"video_file": None, "local_path_input": str(video_path or "")}
+    for key, default in FARM_PROCESS_DEFAULTS.items():
+        kwargs[key] = options.get(key, default)
+    layout = _canonical_layout_mode(str(kwargs["layout_mode"] or LAYOUT_PLAIN))
+    if layout not in (LAYOUT_PLAIN, LAYOUT_WEBCAM_TOP, LAYOUT_WEBCAM_SQUARE_BLUR,
+                      LAYOUT_CENTER_16_9_BLUR, LAYOUT_RETENTION_RINGS,
+                      LAYOUT_WEBCAM_RETENTION_RINGS):
+        layout = LAYOUT_PLAIN
+    kwargs["layout_mode"] = layout
+    kwargs["retention_style"] = str(kwargs["retention_style"] or PRESET_FALLBACKS["retention_style"])
+    kwargs["clip_format"] = str(kwargs["clip_format"] or "9:16")
+    kwargs["whisper_language"] = str(kwargs["whisper_language"] or DEFAULT_WHISPER_LANGUAGE)
+    kwargs["tg_enabled"] = bool(kwargs.get("tg_enabled"))
+    kwargs["tg_bot_token"] = str(kwargs.get("tg_bot_token") or "").strip()
+    kwargs["tg_chat_id"] = str(kwargs.get("tg_chat_id") or "").strip()
+    return kwargs
+
+
+def _farm_workflow_options(options):
+    options = options if isinstance(options, dict) else {}
+    return {
+        "profile": options.get("profile", DEFAULT_PROFILE),
+        "review": False,
+        "rules": dict(options.get("rules", {}) or {}),
+        "custom_rules": str(options.get("custom_rules", "") or ""),
+        "viral_hooks": bool(options.get("viral_hooks", False)),
+        "post_template": str(options.get("post_template", "") or ""),
+    }
+
+
+def run_farm_pipeline(video_path, options, log=None):
+    """Headless process_video run for a downloaded stream; returns rendered file paths."""
+    options = options if isinstance(options, dict) else {}
+    kwargs = farm_process_kwargs(video_path, options)
+    token = _FARM_RUN_OPTIONS.set(_farm_workflow_options(options))
+    produced, last_message = [], ""
+    try:
+        generator = process_video(**kwargs, progress=_FarmProgress())
+        try:
+            for message, files in generator:
+                last_message = str(message or "")
+                if files:
+                    produced = list(files)
+        finally:
+            try:
+                generator.close()
+            except Exception:
+                pass
+    finally:
+        _FARM_RUN_OPTIONS.reset(token)
+    return produced, last_message
+
+
+class _FarmRuntime:
+    """Background monitor + sequential download/clip worker for one farm session."""
+
+    def __init__(self, channels, options, interval=farm.DEFAULT_POLL_INTERVAL,
+                 state_path=FARM_STATE_PATH):
+        self.options = dict(options or {})
+        self.channels = list(channels)
+        self.log_lines = deque(maxlen=200)
+        self.log_lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.in_pipeline = threading.Event()
+        self.jobs = queue.Queue()
+        self.state = farm.FarmState(state_path)
+        self.monitor = farm.FarmMonitor(
+            self.channels,
+            interval=interval,
+            state=self.state,
+            on_live=self._on_live,
+            on_log=self.log,
+            state_path=state_path,
+        )
+        self.worker = threading.Thread(
+            target=self._worker, name="BurmaldaFarmWorker", daemon=True)
+        self.started_at = None
+        self.current_channel = ""
+        self.processed_jobs = 0
+        self.rendered_clips = 0
+        self.last_error = ""
+
+    def log(self, message):
+        line = time.strftime("%H:%M:%S ") + str(message)
+        with self.log_lock:
+            self.log_lines.append(line)
+        print("[farm] " + str(message))
+
+    def _on_live(self, channel, info):
+        self.log("📡 В эфире: %s — %s"
+                 % (channel, info.get("title") or info.get("stream_id") or ""))
+        self.jobs.put((channel, dict(info)))
+        return True
+
+    def start(self):
+        self.started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.worker.start()
+        self.monitor.start()
+        self.log("Ферма запущена: каналов %d, интервал %.0f с."
+                 % (len(self.channels), self.monitor.interval))
+
+    def is_running(self):
+        return self.monitor.is_running() or self.worker.is_alive()
+
+    def stop(self, timeout=5.0):
+        self.stop_event.set()
+        if self.in_pipeline.is_set():
+            try:
+                stop_processing()
+            except Exception:
+                pass
+        self.monitor.stop(timeout=timeout)
+        self.jobs.put(None)
+        if self.worker.is_alive() and self.worker is not threading.current_thread():
+            self.worker.join(timeout=timeout)
+        self.log("Ферма остановлена.")
+
+    def _worker(self):
+        while not self.stop_event.is_set():
+            try:
+                job = self.jobs.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if job is None:
+                break
+            channel, info = job
+            self.current_channel = channel
+            try:
+                self._process_job(channel, info)
+            except Exception as error:
+                self.last_error = str(error)
+                self.log("⚠️ Ошибка обработки %s: %s" % (channel, error))
+            finally:
+                self.current_channel = ""
+
+    def _process_job(self, channel, info):
+        if self.stop_event.is_set():
+            return
+        disk_error = check_free_disk_space(DOWNLOADS_DIR)
+        if disk_error:
+            self.log("⚠️ " + str(disk_error))
+            return
+        self.log("⏬ Скачиваю эфир: %s" % channel)
+        path = downloader.download_media(
+            farm.live_url(channel),
+            DOWNLOADS_DIR,
+            quality=self.options.get("quality", "1080p"),
+            ffmpeg_bin=FFMPEG_BIN,
+            stop_event=self.stop_event,
+            capture_seconds=self.options.get("capture_seconds"),
+            reuse_cached=False,
+        )
+        try:
+            if self.stop_event.is_set():
+                self.log("🛑 Загрузка остановлена.")
+                return
+            self.log("✂️ Нарезаю: %s" % os.path.basename(path))
+            self.in_pipeline.set()
+            try:
+                files, message = run_farm_pipeline(path, self.options, self.log)
+            finally:
+                self.in_pipeline.clear()
+            self.processed_jobs += 1
+            self.rendered_clips += len(files)
+            plain = " ".join(re.sub(r"<[^>]+>", " ", message).split())
+            if plain:
+                self.log("✅ Готово: клипов %d. %s" % (len(files), plain[:300]))
+            else:
+                self.log("✅ Готово: клипов %d." % len(files))
+        finally:
+            self._remove_downloaded_source(path)
+
+    def _remove_downloaded_source(self, path):
+        """Delete the captured stream file, but only when it lives in DOWNLOADS_DIR."""
+        if not path:
+            return
+        try:
+            downloads_root = os.path.realpath(DOWNLOADS_DIR)
+            source_path = os.path.realpath(path)
+            inside = (os.path.commonpath([downloads_root, source_path]) == downloads_root
+                      and os.path.normcase(source_path) != os.path.normcase(downloads_root))
+        except (OSError, ValueError):
+            inside = False
+        if not inside:
+            return
+        try:
+            if os.path.isfile(source_path) or os.path.islink(source_path):
+                os.remove(source_path)
+                self.log("🗑 Исходник удалён для экономии места: %s"
+                         % os.path.basename(path))
+        except OSError as error:
+            self.log("⚠️ Не удалось удалить исходник %s: %s"
+                     % (os.path.basename(path), error))
+
+    def log_text(self):
+        with self.log_lock:
+            return "\n".join(self.log_lines)
+
+    def status_text(self):
+        running = self.is_running()
+        if running:
+            lines = ["🟢 **Ферма работает.** Каналов: %d, интервал проверки: %.0f с."
+                     % (len(self.channels), self.monitor.interval)]
+        else:
+            lines = ["⚪ **Ферма остановлена.** Каналов: %d." % len(self.channels)]
+        if self.started_at:
+            lines.append("Запущена: %s. Обработано эфиров: %d, клипов: %d."
+                         % (self.started_at, self.processed_jobs, self.rendered_clips))
+        records = self.state.snapshot().get("channels", {})
+        for channel in self.channels:
+            record = records.get(channel, {})
+            status = record.get("status", "не проверялся")
+            title = record.get("title") or ""
+            if status == "live":
+                lines.append("- 🔴 %s — в эфире%s" % (channel, (": " + title) if title else ""))
+            elif status == "error":
+                lines.append("- ⚠️ %s — ошибка: %s"
+                             % (channel, record.get("error", "неизвестно")))
+            else:
+                lines.append("- ⚪ %s — %s" % (channel, status))
+        if self.current_channel:
+            lines.append("Сейчас в работе: %s" % self.current_channel)
+        if self.last_error:
+            lines.append("Последняя ошибка: %s" % self.last_error)
+        return "\n".join(lines)
+
+
+_FARM = None
+_FARM_LOCK = threading.Lock()
+
+
+def start_farm(channels_text, interval_seconds=60, capture_seconds=900, quality="1080p",
+               profile_label=None, target_length=40, juicy_threshold=75, max_clips=0,
+               clip_format="9:16", crop_offset="Авто-трекинг", layout_mode=LAYOUT_PLAIN,
+               webcam_pos="Верхний левый угол", webcam_height_pct=30, webcam_zoom=1.35,
+               webcam_face_center=False, webcam_offset_x=0, webcam_offset_y=0,
+               subtitle_style=DEFAULT_SUBTITLE_STYLE, subtitle_font_size=68, margin_v=420,
+               whisper_language=DEFAULT_WHISPER_LANGUAGE, dictionary_text="",
+               burn_hook_title=False, post_template="", review_enabled=False, use_llm=False,
+               llm_provider=DEFAULT_LLM_PROVIDER,
+               llm_model=LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["model"],
+               llm_base_url=LLM_PROVIDERS[DEFAULT_LLM_PROVIDER]["base_url"],
+               llm_key_input="", custom_rules="", viral_hooks=False, uniquify=False,
+               retention_style=PRESET_FALLBACKS["retention_style"],
+               tg_enabled=False, tg_bot_token="", tg_chat_id=""):
+    global _FARM
+    try:
+        channels = farm.parse_channels(channels_text)
+    except farm.ChannelError as error:
+        return "⚠️ " + str(error), ""
+    if not channels:
+        return "⚠️ Добавьте хотя бы один канал (URL Twitch, YouTube или Kick).", ""
+    try:
+        interval = float(interval_seconds)
+    except (TypeError, ValueError):
+        interval = farm.DEFAULT_POLL_INTERVAL
+    interval = max(farm.MIN_POLL_INTERVAL, min(farm.MAX_POLL_INTERVAL, interval))
+    try:
+        capture = float(capture_seconds or 0.0)
+    except (TypeError, ValueError):
+        capture = 0.0
+    capture = capture if capture > 0 else None
+    try:
+        rules = parse_dictionary(dictionary_text)
+    except Exception as error:
+        return "⚠️ " + str(error), ""
+    if profile_label is None:
+        profile_label = PROFILES[DEFAULT_PROFILE]["label"]
+    options = {
+        "quality": str(quality or "1080p"),
+        "capture_seconds": capture,
+        "profile": CONTENT_PROFILE_LABELS.get(profile_label, DEFAULT_PROFILE),
+        "rules": rules,
+        "custom_rules": str(custom_rules or "").strip(),
+        "post_template": str(post_template or ""),
+        "viral_hooks": bool(viral_hooks),
+        "review": False,
+        "target_length": target_length,
+        "juicy_threshold": juicy_threshold,
+        "max_clips": max_clips,
+        "clip_format": clip_format,
+        "crop_offset": crop_offset,
+        "layout_mode": layout_mode,
+        "webcam_pos": webcam_pos,
+        "webcam_height_pct": webcam_height_pct,
+        "webcam_zoom": webcam_zoom,
+        "webcam_face_center": bool(webcam_face_center),
+        "webcam_offset_x": webcam_offset_x,
+        "webcam_offset_y": webcam_offset_y,
+        "subtitle_style": subtitle_style,
+        "subtitle_font_size": subtitle_font_size,
+        "margin_v": margin_v,
+        "whisper_language": whisper_language,
+        "burn_hook_title": bool(burn_hook_title),
+        "use_llm": bool(use_llm),
+        "llm_provider": llm_provider,
+        "llm_model": llm_model,
+        "llm_base_url": llm_base_url,
+        "llm_key_input": llm_key_input,
+        "uniquify": bool(uniquify),
+        "retention_style": retention_style,
+        "tg_enabled": bool(tg_enabled),
+        "tg_bot_token": str(tg_bot_token or "").strip(),
+        "tg_chat_id": str(tg_chat_id or "").strip(),
+    }
+    with _FARM_LOCK:
+        if _FARM is not None and _FARM.is_running():
+            return "⚠️ Ферма уже запущена. Остановите её перед перезапуском.", _FARM.log_text()
+        if _FARM is not None:
+            try:
+                _FARM.stop()
+            except Exception:
+                pass
+        runtime = _FarmRuntime(channels, options, interval=interval)
+        _FARM = runtime
+        try:
+            runtime.start()
+        except Exception as error:
+            return "⚠️ Не удалось запустить ферму: " + str(error), runtime.log_text()
+        return runtime.status_text(), runtime.log_text()
+
+
+def stop_farm():
+    with _FARM_LOCK:
+        runtime = _FARM
+    if runtime is None:
+        return "⚪ Ферма не запущена.", ""
+    try:
+        runtime.stop()
+    except Exception as error:
+        return "⚠️ Ошибка остановки: " + str(error), runtime.log_text()
+    return runtime.status_text(), runtime.log_text()
+
+
+def refresh_farm_status():
+    with _FARM_LOCK:
+        runtime = _FARM
+    if runtime is None:
+        return ("⚪ Ферма остановлена. Добавьте каналы и нажмите «Запустить ферму».", "")
+    return runtime.status_text(), runtime.log_text()
+
+
+def send_telegram_test(tg_bot_token="", tg_chat_id=""):
+    """UI button handler: send a short sendMessage probe and return readable status."""
+    try:
+        _ok, message = telegram_sender.send_text_message(
+            "✅ BurmaldaCutter: тестовое сообщение. Telegram подключён.",
+            tg_bot_token, tg_chat_id)
+    except Exception as error:
+        return "⚠️ Ошибка Telegram: " + str(error)
+    return message
+
+
+test_telegram = send_telegram_test
 
 
 CUSTOM_CSS = """
@@ -6699,6 +7277,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
         <span class="studio-badge">🎙 Whisper</span>
         <span class="studio-badge">🧠 LLM</span>
         <span class="studio-badge">🎞 FFmpeg</span>
+        <a class="studio-badge" href="/landing" target="_blank" rel="noopener">🌐 Лендинг</a>
         </div>
         """,
         elem_classes=["studio-header"]
@@ -6807,12 +7386,13 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                                 info="Угол или центральная зона (треть экрана) — откуда вырезать вебку"
                             )
                         retention_style = gr.Dropdown(
-                            choices=list(RETENTION_STYLES.values()),
+                            choices=list(RETENTION_STYLES.values()) + [RETENTION_BG_STYLE],
                             value=PRESET_FALLBACKS["retention_style"],
                             filterable=False,
                             label="Стиль залипалки",
                             info=("Используется режимами «Кадр + залипалка» и «Вебка + залипалка»: "
-                                  "кольца, тоннель-пожиратель, счётчик отскоков или чаша дуг с множителями")
+                                  "кольца, тоннель-пожиратель, счётчик отскоков, чаша дуг с "
+                                  "множителями или случайное видео из папки retention_bg/")
                         )
                     with gr.Group(elem_classes=["sub-card"]):
                         gr.Markdown("🎥 Геометрия веб-камеры", elem_classes=["panel-title"])
@@ -6987,6 +7567,31 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                                   "и в карточке с кнопкой копирования")
                         )
                     with gr.Group(elem_classes=["sub-card"]):
+                        gr.Markdown("📨 Telegram", elem_classes=["panel-title"])
+                        tg_enabled = gr.Checkbox(
+                            value=False,
+                            label="Отправлять готовые клипы в Telegram",
+                            info=("Каждый готовый MP4 уходит боту вместе с описанием поста; "
+                                  "лимит Bot API — 49.5 МБ на файл")
+                        )
+                        with gr.Row():
+                            tg_bot_token = gr.Textbox(
+                                value="",
+                                type="password",
+                                label="Токен Telegram-бота",
+                                placeholder="Токен от @BotFather или из .env",
+                                info="Можно не заполнять, если задан TELEGRAM_BOT_TOKEN в .env"
+                            )
+                            tg_chat_id = gr.Textbox(
+                                value="",
+                                label="Telegram Chat ID",
+                                placeholder="Ваш Chat ID, например 123456789",
+                                info="Можно не заполнять, если задан TELEGRAM_CHAT_ID в .env"
+                            )
+                        with gr.Row():
+                            tg_test_btn = gr.Button("📨 Тест Telegram", size="sm")
+                        tg_test_status = gr.Markdown("", elem_classes=["preset-status"])
+                    with gr.Group(elem_classes=["sub-card"]):
                         gr.Markdown("🎬 Перед рендером", elem_classes=["panel-title"])
                         review_enabled = gr.Checkbox(
                             value=False,
@@ -7048,6 +7653,38 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                         inputs=[llm_provider],
                         outputs=[llm_model, llm_base_url, llm_key_input]
                     )
+
+                with gr.Tab("🚜 Ферма каналов"):
+                    with gr.Group(elem_classes=["sub-card"]):
+                        gr.Markdown("📡 Автоматическая нарезка эфиров", elem_classes=["panel-title"])
+                        farm_channels = gr.Textbox(
+                            value="",
+                            lines=4,
+                            label="Каналы стримеров (по одному URL в строке)",
+                            placeholder=("https://www.twitch.tv/...\n"
+                                         "https://www.youtube.com/@...\n"
+                                         "https://kick.com/..."),
+                            info=("Twitch, YouTube, Kick. Ферма следит за эфирами, автоматически "
+                                  "скачивает и нарезает клипы текущими настройками из вкладок.")
+                        )
+                        with gr.Row():
+                            farm_interval = gr.Number(value=60, precision=0,
+                                                      label="Интервал проверки (сек)",
+                                                      info="Минимум 10 секунд")
+                            farm_capture = gr.Number(value=900, precision=0,
+                                                     label="Запись эфира (сек)",
+                                                     info="0 — до конца эфира; иначе ограничить фрагментом")
+                            farm_quality = gr.Dropdown(choices=["1080p", "720p"], value="1080p",
+                                                       filterable=False, label="Качество загрузки")
+                        with gr.Row():
+                            farm_start_btn = gr.Button("🚜 Запустить ферму", variant="primary")
+                            farm_stop_btn = gr.Button("🛑 Остановить ферму", variant="stop")
+                        farm_status = gr.Markdown(
+                            "⚪ Ферма остановлена. Добавьте каналы и нажмите «Запустить ферму».",
+                            elem_classes=["preset-status"]
+                        )
+                        farm_log = gr.Textbox(label="Журнал фермы", lines=8, interactive=False)
+                        farm_refresh_btn = gr.Button("🔄 Обновить статус", size="sm")
 
             with gr.Row(elem_classes=["action-row"]):
                 cut_btn = gr.Button("⚡ Нарезать клипы", variant="primary", elem_classes=["accent-btn"])
@@ -7146,7 +7783,10 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             uniquify,
             burn_hook_title,
             viral_hooks,
-            retention_style
+            retention_style,
+            tg_enabled,
+            tg_bot_token,
+            tg_chat_id
         ],
         outputs=[pipeline_payload, file_output]
     )
@@ -7158,7 +7798,8 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                        webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
                        subtitle_style, subtitle_font_size, margin_v, dictionary_text,
                        content_profile, uniquify, burn_hook_title, viral_hooks,
-                       llm_custom_rules, post_template, retention_style]
+                       llm_custom_rules, post_template, retention_style,
+                       tg_enabled, tg_bot_token, tg_chat_id]
     cut_event.then(fn=show_review,
                    outputs=[review_selection, review_current, review_status, review_player])
     review_current.change(fn=review_preview, inputs=[review_current], outputs=[review_player],
@@ -7182,6 +7823,28 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
         outputs=[local_path_input, url_status, preview_state],
         queue=True
     )
+
+    farm_timer = gr.Timer(value=2.0, render=False)
+    farm_inputs = [
+        farm_channels, farm_interval, farm_capture, farm_quality,
+        content_profile, target_length, juicy_threshold, max_clips, clip_format,
+        crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
+        webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
+        subtitle_font_size, margin_v, whisper_language, dictionary_text,
+        burn_hook_title, post_template, review_enabled, use_llm, llm_provider,
+        llm_model, llm_base_url, llm_key_input, llm_custom_rules, viral_hooks,
+        uniquify, retention_style, tg_enabled, tg_bot_token, tg_chat_id,
+    ]
+    tg_test_btn.click(fn=send_telegram_test, inputs=[tg_bot_token, tg_chat_id],
+                      outputs=[tg_test_status])
+    farm_start_btn.click(fn=start_farm, inputs=farm_inputs,
+                         outputs=[farm_status, farm_log])
+    farm_stop_btn.click(fn=stop_farm, inputs=[],
+                        outputs=[farm_status, farm_log])
+    farm_refresh_btn.click(fn=refresh_farm_status, inputs=[],
+                           outputs=[farm_status, farm_log])
+    farm_timer.tick(fn=refresh_farm_status, inputs=[],
+                    outputs=[farm_status, farm_log], queue=False)
 
     stop_btn.click(
         fn=stop_processing,
@@ -7293,6 +7956,32 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
     history_delete.click(fn=delete_history_clip, inputs=[history_selection, history_confirm],
                          outputs=[history_status, history_confirm, history_selection,
                                   history_preview, history_files, history_runs])
+
+
+def register_landing_route(blocks=None):
+    """Serve the static promo page at /landing from the same Gradio server."""
+    blocks = blocks or demo
+    landing_path = os.path.join(CURRENT_DIR, "site", "index.html")
+    if not os.path.isfile(landing_path):
+        return False
+    try:
+        from fastapi.responses import FileResponse
+        app_object = getattr(blocks, "app", None)
+        if app_object is None:
+            return False
+        for route in getattr(app_object, "routes", []):
+            if getattr(route, "path", None) == "/landing":
+                return True
+
+        @app_object.get("/landing", include_in_schema=False)
+        def _landing_page():
+            return FileResponse(landing_path, media_type="text/html; charset=utf-8")
+        return True
+    except Exception:
+        return False
+
+
+LANDING_ROUTE_READY = register_landing_route()
 
 
 DEFAULT_SERVER_PORT = 7860

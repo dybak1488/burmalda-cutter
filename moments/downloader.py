@@ -190,8 +190,14 @@ def _friendly_error(message):
 
 
 def download_media(url, output_dir, quality="1080p", ffmpeg_bin=None,
-                   progress_cb=None, stop_event=None):
+                   progress_cb=None, stop_event=None, capture_seconds=None,
+                   reuse_cached=True):
     """Download `url` into `output_dir` and return the absolute path of the video.
+
+    `capture_seconds` limits a live stream capture to a single time range (yt-dlp's
+    download_ranges), which lets the farm grab a finite fragment of an ongoing broadcast.
+    `reuse_cached=False` skips the id-based cache lookup, so a new live stream on the same
+    channel URL is never replaced by an older download.
 
     Raises DownloadCancelled when `stop_event` is set, ValueError for bad input
     and RuntimeError with a readable message for yt-dlp failures.
@@ -226,11 +232,20 @@ def download_media(url, output_dir, quality="1080p", ffmpeg_bin=None,
         # a bare "ffmpeg" is left to PATH resolution instead of a fake path
         options["ffmpeg_location"] = ffmpeg_bin
 
+    if capture_seconds is not None:
+        try:
+            limit = float(capture_seconds)
+        except (TypeError, ValueError):
+            limit = 0.0
+        if limit > 0:
+            options["download_ranges"] = (
+                lambda info, ydl, end=limit: [{"start_time": 0.0, "end_time": end}])
+
     before_temp = _incomplete_temp_files(output_dir)
     prepared = None
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
-            cached = _cached_file_from_url(output_dir, url)
+            cached = _cached_file_from_url(output_dir, url) if reuse_cached else None
             if cached is not None:
                 _notify_cached(progress_cb, cached)
                 return cached

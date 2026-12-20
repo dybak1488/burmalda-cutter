@@ -50,6 +50,7 @@ def tab_labels():
 TAB_FRAME = "🎥 Кадр и вебка"
 TAB_SUBS = "💬 Субтитры и нарезка"
 TAB_LLM = "🤖 Нейросеть (LLM)"
+TAB_FARM = "🚜 Ферма каналов"
 
 EXPECTED_TABS = {
     TAB_FRAME: [
@@ -98,7 +99,7 @@ class BrandingTests(unittest.TestCase):
 
 class TabsTests(unittest.TestCase):
     def test_three_tabs_in_order(self):
-        self.assertEqual(tab_labels(), [TAB_FRAME, TAB_SUBS, TAB_LLM])
+        self.assertEqual(tab_labels(), [TAB_FRAME, TAB_SUBS, TAB_LLM, TAB_FARM])
 
     def test_every_setting_sits_in_its_own_tab(self):
         for tab, labels in EXPECTED_TABS.items():
