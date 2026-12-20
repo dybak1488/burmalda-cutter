@@ -13,7 +13,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 import app
-from moments import farm
+from moments import chat_peaks, farm
+from moments.scoring import CandidateScorer
 
 
 class FakeYDL:
@@ -178,6 +179,134 @@ class FarmStateTests(unittest.TestCase):
         self.assertEqual(state.snapshot()["channels"], {})
 
 
+class FakeChatSocket:
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+        self.sent = []
+        self.closed = False
+        self.timeout = None
+
+    def settimeout(self, value):
+        self.timeout = value
+
+    def sendall(self, data):
+        self.sent.append(data.decode("utf-8", "replace"))
+
+    def recv(self, _size):
+        if not self.chunks:
+            raise OSError("closed")
+        item = self.chunks.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        if isinstance(item, str):
+            return item.encode("utf-8")
+        return item
+
+    def shutdown(self, _how):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class ChatPeakTests(unittest.TestCase):
+    def test_twitch_channel_name_and_platform_detection(self):
+        self.assertEqual(chat_peaks.twitch_channel_name(
+            "https://www.twitch.tv/SomeStreamer"), "somestreamer")
+        self.assertEqual(chat_peaks.twitch_channel_name("#Channel"), "channel")
+        self.assertEqual(chat_peaks.twitch_channel_name("twitch:Channel"), "channel")
+        self.assertTrue(chat_peaks.is_twitch_channel("https://twitch.tv/a"))
+        self.assertFalse(chat_peaks.is_twitch_channel("https://kick.com/a"))
+        self.assertFalse(chat_peaks.is_twitch_channel("https://www.youtube.com/@a"))
+
+    def test_privmsg_lines_are_counted_per_second(self):
+        now = [100.0]
+        collector = chat_peaks.TwitchChatCollector("https://twitch.tv/chan",
+                                                   clock=lambda: now[0])
+        collector._started_at = 100.0
+        for moment in (100.2, 100.7, 101.1, 103.0):
+            now[0] = moment
+            collector.record_message()
+        self.assertEqual(collector.msgs_per_sec, [2.0, 1.0, 0.0, 1.0])
+
+    def test_is_privmsg_line_ignores_ping_and_other_irc_lines(self):
+        self.assertTrue(chat_peaks.is_privmsg_line(
+            ":user!user@user.tmi.twitch.tv PRIVMSG #chan :hello"))
+        self.assertFalse(chat_peaks.is_privmsg_line("PING :tmi.twitch.tv"))
+        self.assertFalse(chat_peaks.is_privmsg_line(
+            ":tmi.twitch.tv ROOMSTATE #chan"))
+
+    def test_irc_reader_joins_anonymous_answers_ping_and_counts_messages(self):
+        sock = FakeChatSocket([
+            b":tmi.twitch.tv 001 justinfan12345 :Welcome\r\n"
+            b"PING :tmi.twitch.tv\r\n"
+            b":user!user@user.tmi.twitch.tv PRIVMSG #chan :hello\r\n"
+            b":other!other@other.tmi.twitch.tv PRIVMSG #chan :hi\r\n",
+        ])
+        addresses = []
+
+        def factory(address, timeout=None):
+            addresses.append(address)
+            return sock
+
+        collector = chat_peaks.TwitchChatCollector(
+            "https://www.twitch.tv/chan", socket_factory=factory,
+            clock=lambda: 50.0)
+        self.assertTrue(collector.start())
+        collector.join(timeout=2.0)
+        self.assertFalse(collector._thread.is_alive())
+
+        self.assertEqual(addresses, [(chat_peaks.TWITCH_IRC_HOST,
+                                      chat_peaks.TWITCH_IRC_PORT)])
+        sent = [line.strip() for line in sock.sent]
+        self.assertIn("NICK justinfan12345", sent)
+        self.assertIn("JOIN #chan", sent)
+        self.assertIn("PONG :tmi.twitch.tv", sent)
+        self.assertEqual(collector.msgs_per_sec, [2.0])
+        self.assertTrue(sock.closed)
+
+    def test_kick_and_youtube_return_empty_without_opening_socket(self):
+        calls = []
+
+        def factory(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise AssertionError("socket must not be opened")
+
+        self.assertIsNone(chat_peaks.start_chat_collector(
+            "https://kick.com/streamer", socket_factory=factory))
+        collector = chat_peaks.TwitchChatCollector(
+            "https://www.youtube.com/@streamer", socket_factory=factory)
+        self.assertFalse(collector.start())
+        self.assertEqual(collector.msgs_per_sec, [])
+        self.assertEqual(chat_peaks.collect_twitch_chat(
+            "https://www.youtube.com/@streamer", duration=1,
+            socket_factory=factory), [])
+        self.assertEqual(calls, [])
+
+    def test_candidate_scorer_chat_spike_adds_bonus(self):
+        words = [{"word": "wow", "start": 16.0, "end": 16.2},
+                 {"word": "insane", "start": 17.0, "end": 17.2},
+                 {"word": "play", "start": 18.0, "end": 18.4}]
+        rms = [0.1] * 60
+        motion = [0.1] * 60
+        flat_chat = [0.0] * 60
+        spike_chat = [0.0] * 60
+        spike_chat[18] = 20.0
+        spike_chat[19] = 15.0
+
+        base = CandidateScorer(words, rms, motion, chat_msgs_per_sec=flat_chat)
+        spiked = CandidateScorer(words, rms, motion, chat_msgs_per_sec=spike_chat)
+        base_features = base.features(15.0, 25.0)
+        spike_features = spiked.features(15.0, 25.0)
+
+        self.assertEqual(base_features["chat_bonus"], 0.0)
+        self.assertGreater(spike_features["chat_peak"], 0.0)
+        self.assertGreater(spike_features["chat_bonus"], 0.0)
+        self.assertGreaterEqual(spike_features["score"], base_features["score"])
+        self.assertLessEqual(spike_features["chat_bonus"],
+                             CandidateScorer.CHAT_BONUS_MAX)
+
+
 class FakeChecker:
     def __init__(self, results):
         self.results = results
@@ -245,6 +374,33 @@ class FarmMonitorTests(unittest.TestCase):
         self.assertEqual(len(monitor.poll_once()), 1)
         self.assertEqual(len(attempts), 2)
         self.assertFalse(monitor.state.is_processed(channel, "s1"))
+
+    def test_stream_chunks_mode_keeps_stream_active_until_offline(self):
+        channel = "https://www.twitch.tv/a"
+        checker = FakeChecker({channel: {"is_live": True, "id": "s1", "title": "Live"}})
+        seen = []
+        monitor = farm.FarmMonitor(
+            [channel], interval=10, checker=checker, poll_immediately=False,
+            stream_chunks=True,
+            on_live=lambda url, info: seen.append((url, info)) or True)
+        self.assertTrue(monitor.poll_once())
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(monitor.active_stream(channel), "s1")
+        # Still live: no duplicate job and the whole stream is not marked finished.
+        self.assertEqual(monitor.poll_once(), [])
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(monitor.state.is_processed(channel, "s1"))
+
+        checker.results[channel] = {"is_live": False, "id": "s1"}
+        self.assertEqual(monitor.poll_once(), [])
+        self.assertIsNone(monitor.active_stream(channel))
+        self.assertTrue(monitor.state.is_processed(channel, "s1"))
+
+        # A new broadcast on the same channel starts a new chunked session.
+        checker.results[channel] = {"is_live": True, "id": "s2"}
+        self.assertEqual(len(monitor.poll_once()), 1)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(monitor.active_stream(channel), "s2")
 
     def test_start_and_stop_background_thread(self):
         channel = "https://www.twitch.tv/a"
@@ -338,6 +494,9 @@ class AppFarmIntegrationTests(unittest.TestCase):
             self.assertEqual(runtime.options["custom_rules"], "keep it punchy")
             self.assertTrue(runtime.options["viral_hooks"])
             self.assertFalse(runtime.options["review"])
+            self.assertTrue(runtime.options["stream_chunks"])
+            self.assertTrue(runtime.options["farm_stream_chunks"])
+            self.assertFalse(runtime.options["llm_vision"])
             self.assertEqual((status, log), ("status", "log"))
         finally:
             app._FARM = previous
@@ -447,6 +606,103 @@ class FarmCleanupTests(unittest.TestCase):
         self.assertTrue(os.path.exists(outside))
         self.assertNotIn("Не удалось удалить", runtime.log_text())
 
+    def test_start_farm_forwards_llm_vision_and_stream_chunk_options(self):
+        previous = app._FARM
+        app._FARM = None
+        try:
+            with mock.patch.object(app, "_FarmRuntime", FakeRuntime):
+                app.start_farm("https://www.twitch.tv/a", llm_vision=True,
+                               farm_stream_chunks=False)
+            runtime = FakeRuntime.last_instance
+            self.assertTrue(runtime.options["llm_vision"])
+            self.assertFalse(runtime.options["stream_chunks"])
+            self.assertFalse(runtime.options["farm_stream_chunks"])
+        finally:
+            app._FARM = previous
+
+    def test_stream_chunk_loop_downloads_processes_and_deletes_while_live(self):
+        runtime = self.make_runtime({
+            "tg_enabled": False, "stream_chunks": True,
+            "capture_seconds": 600, "quality": "720p",
+        })
+        downloads = []
+        pipeline_calls = []
+        processed_flags = []
+        collectors = []
+
+        def fake_download(url, dest, **kwargs):
+            self.assertEqual(url, farm.live_url(self.channel))
+            self.assertEqual(dest, self.downloads)
+            downloads.append(kwargs)
+            path = os.path.join(dest, "chunk_%d.mp4" % len(downloads))
+            with open(path, "wb") as handle:
+                handle.write(b"chunk data")
+            return path
+
+        def fake_pipeline(path, options, log):
+            self.assertTrue(os.path.isfile(path))
+            processed_flags.append(
+                runtime.state.is_processed(self.channel, "s1"))
+            pipeline_calls.append((path, dict(options)))
+            return (["clip_%d.mp4" % len(pipeline_calls)], "Готово")
+
+        class FakeCollector:
+            def __init__(self):
+                self.stops = 0
+
+            def stop(self):
+                self.stops += 1
+                return [0.0, 0.0, 4.0, 0.0]
+
+        def fake_start_collector(channel, stop_event=None):
+            collector = FakeCollector()
+            collectors.append((channel, collector))
+            return collector
+
+        live_results = iter([
+            {"is_live": True, "id": "s1", "title": "Live"},
+            {"is_live": False, "id": "s1", "title": "Live"},
+        ])
+
+        def fake_check(channel):
+            return next(live_results, {"is_live": False, "id": "s1"})
+
+        with mock.patch.object(app, "check_free_disk_space", return_value=None), \
+                mock.patch.object(app.downloader, "download_media",
+                                  side_effect=fake_download), \
+                mock.patch.object(app, "run_farm_pipeline",
+                                  side_effect=fake_pipeline), \
+                mock.patch.object(app.chat_peaks, "start_chat_collector",
+                                  side_effect=fake_start_collector), \
+                mock.patch.object(farm, "check_channel_live",
+                                  side_effect=fake_check):
+            runtime._process_job(self.channel, {"stream_id": "s1"})
+
+        # Two chunks: checker says live before chunk 2, offline before chunk 3.
+        self.assertEqual(len(pipeline_calls), 2)
+        self.assertEqual(len(downloads), 2)
+        for kwargs in downloads:
+            self.assertEqual(kwargs["capture_seconds"], 600.0)
+            self.assertEqual(kwargs["quality"], "720p")
+            self.assertFalse(kwargs["reuse_cached"])
+        self.assertNotEqual(pipeline_calls[0][0], pipeline_calls[1][0])
+        for _path, options in pipeline_calls:
+            self.assertEqual(options["msgs_per_sec"], [0.0, 0.0, 4.0, 0.0])
+            self.assertEqual(options["chat_msgs_per_sec"], [0.0, 0.0, 4.0, 0.0])
+        self.assertEqual(processed_flags, [False, False])
+        self.assertEqual(len(collectors), 2)
+        self.assertTrue(all(channel == self.channel for channel, _c in collectors))
+        self.assertTrue(all(c.stops == 1 for _channel, c in collectors))
+        # Every chunk source is removed right after its pipeline run.
+        self.assertEqual(
+            [path for path, _options in pipeline_calls if os.path.exists(path)], [])
+        self.assertTrue(runtime.state.is_processed(self.channel, "s1"))
+        log = runtime.log_text()
+        self.assertIn("Потоковая нарезка эфира", log)
+        self.assertIn("📴 Эфир завершён", log)
+        self.assertGreaterEqual(
+            log.count("🗑 Исходник удалён для экономии места"), 2)
+
     def test_start_farm_forwards_telegram_options(self):
         previous = app._FARM
         app._FARM = None
@@ -476,6 +732,15 @@ class FarmUiWiringTests(unittest.TestCase):
         self.assertIn("start_farm", names)
         self.assertIn("stop_farm", names)
         self.assertIn("refresh_farm_status", names)
+
+    def test_stream_chunks_checkbox_is_present_and_default_on(self):
+        checkboxes = [
+            block for block in app.demo.blocks.values()
+            if type(block).__name__ == "Checkbox"
+            and block.label == "Потоковая нарезка эфира кусками"
+        ]
+        self.assertEqual(len(checkboxes), 1)
+        self.assertTrue(checkboxes[0].value)
 
 
 if __name__ == "__main__":

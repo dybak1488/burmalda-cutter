@@ -25,6 +25,9 @@ MIN_POLL_INTERVAL = 10.0
 MAX_POLL_INTERVAL = 3600.0
 MAX_PROCESSED_STREAMS = 500
 MAX_EVENTS = 200
+# Live stream chunk length for continuous clipping: 10 minutes per chunk keeps
+# downloads and pipeline runs short while the rest of the broadcast stays live.
+DEFAULT_STREAM_CHUNK_SECONDS = 600.0
 CHANNEL_SPLIT_RE = re.compile(r"[\s,;]+")
 
 
@@ -313,7 +316,8 @@ class FarmMonitor:
     """Background poller: checks channels on an interval and calls `on_live` once per stream."""
 
     def __init__(self, channels, interval=DEFAULT_POLL_INTERVAL, state=None, on_live=None,
-                 on_log=None, checker=None, state_path=None, poll_immediately=True):
+                 on_log=None, checker=None, state_path=None, poll_immediately=True,
+                 stream_chunks=False):
         if isinstance(channels, str):
             channels = parse_channels(channels)
         else:
@@ -334,6 +338,9 @@ class FarmMonitor:
         self.on_log = on_log
         self._checker = checker or check_channel_live
         self.poll_immediately = bool(poll_immediately)
+        self.stream_chunks = bool(stream_chunks)
+        self._active_streams = {}
+        self._stream_lock = threading.RLock()
         self._stop = threading.Event()
         self._thread = None
         self._lock = threading.Lock()
@@ -383,6 +390,35 @@ class FarmMonitor:
             except Exception:
                 pass
 
+    def active_stream(self, channel):
+        """Stream id currently being processed chunk-by-chunk for this channel."""
+        with self._stream_lock:
+            return self._active_streams.get(channel)
+
+    def release_stream(self, channel, stream_id=None):
+        """Forget an active chunk stream without marking it processed (retry possible)."""
+        with self._stream_lock:
+            current = self._active_streams.get(channel)
+            if current is not None and (stream_id is None or current == stream_id):
+                self._active_streams.pop(channel, None)
+                return True
+            return False
+
+    def mark_stream_finished(self, channel, stream_id=None):
+        """Mark a chunked live stream as fully handled once the broadcast is over."""
+        with self._stream_lock:
+            active = self._active_streams.pop(channel, None)
+        target_id = str(stream_id or active or "").strip()
+        if not target_id:
+            return False
+        self.state.mark_processed(channel, target_id)
+        try:
+            self.state.save()
+        except Exception:
+            pass
+        self.log("📴 Эфир завершён: %s" % channel)
+        return True
+
     def poll_once(self):
         """Check every channel once; returns events discovered in this pass."""
         events = []
@@ -408,8 +444,23 @@ class FarmMonitor:
                 self.state.update_channel(
                     channel, status="offline", stream_id=parsed["stream_id"],
                     title=parsed["title"], error="")
-            if not parsed["is_live"]:
+                # In streaming mode the whole broadcast is only marked processed after
+                # it goes offline; individual chunks keep the stream active meanwhile.
+                if self.stream_chunks:
+                    active = self.active_stream(channel)
+                    if active is not None:
+                        self.release_stream(channel, active)
+                        self.state.mark_processed(channel, active)
+                        self.log("📴 Эфир завершён: %s" % channel)
                 continue
+            if self.stream_chunks:
+                active = self.active_stream(channel)
+                if active == parsed["stream_id"]:
+                    continue              # already being processed in chunks
+                if active is not None:
+                    # a new stream id replaced the previous one on the same channel
+                    self.release_stream(channel, active)
+                    self.state.mark_processed(channel, active)
             if self.state.is_processed(channel, parsed["stream_id"]):
                 continue
             event = {"channel": channel, "platform": channel_platform(channel)}
@@ -428,9 +479,15 @@ class FarmMonitor:
                     accepted = False
                     self.log("Не удалось обработать эфир %s: %s" % (channel, error))
             if accepted:
-                self.state.mark_processed(channel, parsed["stream_id"])
-                self.log("Обнаружен эфир: %s — %s"
-                         % (channel, parsed["title"] or parsed["stream_id"]))
+                if self.stream_chunks:
+                    with self._stream_lock:
+                        self._active_streams[channel] = parsed["stream_id"]
+                    self.log("🔁 Эфир в потоковой нарезке: %s — %s"
+                             % (channel, parsed["title"] or parsed["stream_id"]))
+                else:
+                    self.state.mark_processed(channel, parsed["stream_id"])
+                    self.log("Обнаружен эфир: %s — %s"
+                             % (channel, parsed["title"] or parsed["stream_id"]))
         try:
             self.state.save()
         except Exception:

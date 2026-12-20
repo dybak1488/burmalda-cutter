@@ -39,6 +39,7 @@ EXPECTED_WIRING = [
     ("llm_model", "Textbox"),
     ("llm_base_url", "Textbox"),
     ("llm_key_input", "Textbox"),
+    ("llm_vision", "Checkbox"),
     ("uniquify", "Checkbox"),
     ("burn_hook_title", "Checkbox"),
     ("viral_hooks", "Checkbox"),
@@ -89,10 +90,10 @@ class ProcessVideoSignatureTests(unittest.TestCase):
         widgets = click_inputs()
         for name, widget in zip(params, widgets):
             if type(widget).__name__ == "Checkbox":
-                self.assertIn(name, {"webcam_face_center", "use_llm", "uniquify",
+                self.assertIn(name, {"webcam_face_center", "use_llm", "llm_vision", "uniquify",
                                      "burn_hook_title", "viral_hooks", "tg_enabled"},
                               "чекбокс подан в параметр %r" % name)
-            if name in {"webcam_face_center", "use_llm", "uniquify", "burn_hook_title",
+            if name in {"webcam_face_center", "use_llm", "llm_vision", "uniquify", "burn_hook_title",
                        "viral_hooks", "tg_enabled"}:
                 self.assertEqual(type(widget).__name__, "Checkbox",
                                  "в параметр %r подан %s" % (name, type(widget).__name__))
@@ -143,6 +144,7 @@ class ProcessVideoCallTests(unittest.TestCase):
             llm_model="llama-3.3-70b-versatile",
             llm_base_url="https://api.groq.com/openai/v1/chat/completions",
             llm_key_input="key",
+            llm_vision=False,
             uniquify=False,
             burn_hook_title=False,
             viral_hooks=False,
