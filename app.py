@@ -3644,95 +3644,73 @@ def probe_video_duration(path: str):
     return _probe_media(path, key)[2]
 
 
-class RetentionFootage(tuple):
-    """(path, offset, loop) footage pick; supports tuple, attribute and key access."""
-
-    def __new__(cls, path, offset, loop):
-        return super().__new__(cls, (str(path), float(offset), bool(loop)))
-
-    @property
-    def path(self):
-        return self[0]
-
-    @property
-    def offset(self):
-        return self[1]
-
-    @property
-    def loop(self):
-        return self[2]
-
-    def __getitem__(self, key):
-        if isinstance(key, str):
-            if key not in ("path", "offset", "loop"):
-                raise KeyError(key)
-            return getattr(self, key)
-        return super().__getitem__(key)
-
-
 def _retention_bg_files():
-    """Video files available in retention_bg/, sorted for reproducible tests."""
+    """All video files in retention_bg/ (recursively), sorted for reproducible tests."""
     folder = RETENTION_BG_DIR
+    files = []
     try:
-        entries = os.listdir(folder)
+        for root, dirs, entries in os.walk(folder):
+            dirs.sort()
+            for name in entries:
+                if os.path.splitext(name)[1].lower() not in RETENTION_BG_EXTENSIONS:
+                    continue
+                path = os.path.join(root, name)
+                if os.path.isfile(path):
+                    files.append(path)
     except OSError:
         return []
-    files = []
-    for name in entries:
-        if os.path.splitext(name)[1].lower() not in RETENTION_BG_EXTENSIONS:
-            continue
-        path = os.path.join(folder, name)
-        if os.path.isfile(path):
-            files.append(path)
     files.sort()
     return files
 
 
-def _pick_retention_footage(clip_duration: float):
-    """Pick a random retention_bg video and a start offset covering clip_duration.
-
-    Returns RetentionFootage(path, offset, loop) or None when the folder has no video
-    files. If the footage is shorter than the clip, offset is 0 and loop is True so the
-    renderer can feed it with ``-stream_loop -1``.
-    """
-    files = _retention_bg_files()
-    if not files:
-        return None
-    path = random.choice(files)
+def _retention_video_duration(path: str) -> float:
+    """Duration of a retention_bg file in seconds, 0.0 when unknown."""
     try:
         raw_duration = probe_video_duration(path)
         duration = float(raw_duration) if raw_duration is not None else 0.0
-    except (TypeError, ValueError):
-        duration = 0.0
     except Exception:
         duration = 0.0
+    return duration if duration > 0 else 0.0
+
+
+def _build_retention_playlist(clip_duration: float) -> list[str]:
+    """Build a playlist of retention_bg clips covering clip_duration from their start.
+
+    Every shuffled pass appends each file once (never the same file twice in a row when
+    more than one file exists), and passes repeat until the summed durations reach
+    clip_duration. Returns [] when the folder has no video files.
+    """
+    files = _retention_bg_files()
+    if not files:
+        return []
     try:
         wanted = max(0.0, float(clip_duration or 0.0))
     except (TypeError, ValueError):
         wanted = 0.0
-    if duration <= 0:
-        return RetentionFootage(path, 0.0, True)
-    if duration >= wanted:
-        room = max(0.0, duration - wanted)
-        offset = random.uniform(0.0, room) if room > 0 else 0.0
-        return RetentionFootage(path, offset, False)
-    return RetentionFootage(path, 0.0, True)
-
-
-def _footage_parts(footage):
-    """Normalize a footage pick (from _pick_retention_footage or a test double)."""
-    if isinstance(footage, str):
-        return footage, 0.0, False
-    if isinstance(footage, dict):
-        return (str(footage.get("path") or ""),
-                float(footage.get("offset") or 0.0),
-                bool(footage.get("loop")))
-    if hasattr(footage, "path"):
-        return (str(footage.path),
-                float(getattr(footage, "offset", 0.0) or 0.0),
-                bool(getattr(footage, "loop", False)))
-    path, offset, loop = footage
-    return str(path), float(offset or 0.0), bool(loop)
+    if wanted <= 0:
+        return [random.choice(files)]
+    durations = {path: _retention_video_duration(path) for path in files}
+    playlist = []
+    total = 0.0
+    while total < wanted:
+        pool = list(files)
+        random.shuffle(pool)
+        if len(pool) > 1 and playlist and pool[0] == playlist[-1]:
+            pool[0], pool[-1] = pool[-1], pool[0]
+        pass_gain = 0.0
+        for path in pool:
+            playlist.append(path)
+            duration = durations.get(path, 0.0)
+            total += duration
+            pass_gain += duration
+            if total >= wanted:
+                break
+        if total >= wanted:
+            break
+        if pass_gain <= 0.0:
+            # Every file has unknown/zero duration — stop instead of looping forever.
+            break
+    return playlist
 
 
 def webcam_preview_geometry(src_size, clip_format="9:16", webcam_pos="Верхний левый угол",
@@ -5148,7 +5126,7 @@ def render_clip_ffmpeg(
         main_h, ret_h = retention_split_height(target_h)
         clip_duration = max(0.0, end_t - start_t)
         footage_style = str(retention_style or "").strip() == RETENTION_BG_STYLE
-        footage = _pick_retention_footage(clip_duration) if footage_style else None
+        playlist = _build_retention_playlist(clip_duration) if footage_style else []
         ret_mp4 = None
         try:
             retention_dir = temp_dir or (os.path.dirname(ass_path) or None)
@@ -5173,17 +5151,25 @@ def render_clip_ffmpeg(
                 except Exception:
                     pass
 
-            if footage is not None:
-                footage_path, footage_offset, footage_loop = _footage_parts(footage)
-                bottom = (f"[1:v]scale={target_w}:{ret_h}:force_original_aspect_ratio=increase,"
-                          f"crop={target_w}:{ret_h},setsar=1,"
-                          f"trim=duration={clip_duration:.3f},"
-                          f"setpts=PTS-STARTPTS[bot]")
+            if playlist:
                 footage_args = []
-                if footage_loop:
-                    footage_args += ["-stream_loop", "-1"]
-                footage_args += ["-an", "-ss", f"{footage_offset:.3f}",
-                                 "-i", footage_path]
+                for footage_path in playlist:
+                    footage_args += ["-an", "-i", footage_path]
+                scale_crop = (f"scale={target_w}:{ret_h}:force_original_aspect_ratio=increase,"
+                              f"crop={target_w}:{ret_h},setsar=1")
+                if len(playlist) == 1:
+                    bottom = (f"[1:v]{scale_crop},"
+                              f"trim=duration={clip_duration:.3f},"
+                              f"setpts=PTS-STARTPTS[bot]")
+                else:
+                    chains = []
+                    for index in range(len(playlist)):
+                        chains.append(f"[{index + 1}:v]{scale_crop}[v{index}]")
+                    concat_inputs = "".join(f"[v{index}]" for index in range(len(playlist)))
+                    chains.append(f"{concat_inputs}concat=n={len(playlist)}:v=1:a=0,"
+                                  f"trim=duration={clip_duration:.3f},"
+                                  f"setpts=PTS-STARTPTS[bot]")
+                    bottom = ";".join(chains)
             else:
                 fd, ret_mp4 = tempfile.mkstemp(prefix="bc_retention_", suffix=".mp4",
                                                dir=retention_dir)

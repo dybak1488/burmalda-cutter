@@ -577,5 +577,94 @@ class RetentionStyleTests(unittest.TestCase):
             app.PRESET_FALLBACKS["retention_style"])
 
 
+class RetentionBgPlaylistTests(unittest.TestCase):
+    def make_folder(self, specs):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        durations = {}
+        for rel, duration in specs.items():
+            path = os.path.join(temp, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as handle:
+                handle.write(b"fake")
+            durations[os.path.normpath(path)] = duration
+        return temp, durations
+
+    def patch_folder(self, temp, durations):
+        def lookup(path):
+            return durations.get(os.path.normpath(path))
+
+        return (mock.patch.object(app, "RETENTION_BG_DIR", temp),
+                mock.patch.object(app, "probe_video_duration", side_effect=lookup))
+
+    def test_empty_folder_builds_an_empty_playlist(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        with mock.patch.object(app, "RETENTION_BG_DIR", temp):
+            self.assertEqual(app._build_retention_playlist(45.0), [])
+
+    def test_playlist_stitches_different_clips_without_looping_one(self):
+        temp, durations = self.make_folder({
+            "a.mp4": 10.0, "b.mkv": 10.0, "sub/c.webm": 10.0, "d.mov": 10.0,
+            "ignore.txt": 10.0,
+        })
+        folder_patch, probe_patch = self.patch_folder(temp, durations)
+        with folder_patch, probe_patch:
+            self.assertEqual(len(app._retention_bg_files()), 4)
+            playlist = app._build_retention_playlist(45.0)
+
+        # 4 clips of 10s give 40s: the first pass uses every file once, then the
+        # second pass adds at least one more clip from the start.
+        self.assertGreaterEqual(len(playlist), 5)
+        video_files = {path for path in durations if not path.endswith(".txt")}
+        self.assertEqual(set(playlist[:4]), video_files)
+        for previous, following in zip(playlist, playlist[1:]):
+            self.assertNotEqual(previous, following,
+                                "один ролик не должен идти дважды подряд")
+        self.assertTrue(all(os.path.isabs(path) for path in playlist))
+        self.assertTrue(all(not path.endswith(".txt") for path in playlist))
+
+    def test_playlist_keeps_taking_clips_until_the_clip_is_covered(self):
+        temp, durations = self.make_folder({"a.mp4": 5.0, "b.mp4": 5.0})
+        folder_patch, probe_patch = self.patch_folder(temp, durations)
+        with folder_patch, probe_patch:
+            playlist = app._build_retention_playlist(12.0)
+        self.assertEqual(len(playlist), 3)
+        self.assertEqual(len(set(playlist[:2])), 2)
+        for previous, following in zip(playlist, playlist[1:]):
+            self.assertNotEqual(previous, following)
+
+    def test_footage_style_renders_concatenated_playlist(self):
+        temp, durations = self.make_folder({
+            "a.mp4": 10.0, "b.mp4": 10.0, "c.mp4": 10.0,
+        })
+        folder_patch, probe_patch = self.patch_folder(temp, durations)
+        captured = {}
+
+        def fake_run(cmd, duration, progress_cb=None):
+            captured["cmd"] = cmd
+
+        with folder_patch, probe_patch, \
+                mock.patch.object(app, "run_ffmpeg_with_progress", side_effect=fake_run), \
+                mock.patch.object(app, "probe_has_audio", return_value=False), \
+                mock.patch.object(app, "measure_loudness", return_value=None):
+            app.render_clip_ffmpeg("v.mp4", 0.0, 25.0, "s.ass", "out.mp4",
+                                   layout_mode=app.LAYOUT_RETENTION_RINGS,
+                                   retention_style=app.RETENTION_BG_STYLE,
+                                   crop_offset="Центр")
+
+        cmd = captured["cmd"]
+        self.assertNotIn("-stream_loop", cmd)
+        self.assertEqual(cmd.count("-i"), 4, "основной ролик + три футажа")
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        self.assertIn("[1:v]scale=", graph)
+        self.assertIn("[2:v]scale=", graph)
+        self.assertIn("[3:v]scale=", graph)
+        self.assertIn("concat=n=3:v=1:a=0", graph)
+        self.assertIn("trim=duration=25.000,setpts=PTS-STARTPTS[bot]", graph)
+        self.assertNotIn("stream_loop", graph)
+        # no random -ss offset is applied to footage inputs
+        self.assertEqual(cmd.count("-ss"), 1)
+        self.assertEqual(cmd.count("-to"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
