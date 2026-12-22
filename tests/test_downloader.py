@@ -110,6 +110,7 @@ class DownloadTests(DownloaderTestCase):
         self.assertEqual(options["merge_output_format"], "mp4")
         self.assertEqual(options["outtmpl"], os.path.join(self.temp, "%(id)s.%(ext)s"))
         self.assertIn("height<=720", options["format"])
+        self.assertTrue(options["no_color"])
 
     def test_existing_file_is_returned_without_a_second_download(self):
         cached = os.path.join(self.temp, "abc123.mp4")
@@ -143,18 +144,33 @@ class DownloadTests(DownloaderTestCase):
             with self.assertRaisesRegex(RuntimeError, "yt-dlp не установлен"):
                 downloader.download_media("https://youtu.be/abc123", self.temp)
 
-    def test_capture_seconds_sets_download_ranges(self):
+    def test_capture_seconds_limits_live_capture_without_download_ranges(self):
         downloader.download_media("https://www.twitch.tv/somechannel", self.temp,
                                   capture_seconds=120)
         options = FakeYoutubeDL.instances[0].options
-        self.assertIn("download_ranges", options)
-        ranges = options["download_ranges"]({"id": "abc123"}, FakeYoutubeDL.instances[0])
-        self.assertEqual(ranges, [{"start_time": 0.0, "end_time": 120.0}])
+        # download_ranges crashes FFmpeg on Twitch live HLS (code 3199971767)
+        self.assertNotIn("download_ranges", options)
+        self.assertTrue(options["hls_use_mpegts"])
+        self.assertFalse(options["live_from_start"])
+        self.assertTrue(options["no_color"])
+        self.assertEqual(options["external_downloader_args"],
+                         {"ffmpeg_i": ["-t", "120.0"]})
 
     def test_non_positive_capture_seconds_is_ignored(self):
         downloader.download_media("https://www.twitch.tv/somechannel", self.temp,
                                   capture_seconds=0)
-        self.assertNotIn("download_ranges", FakeYoutubeDL.instances[0].options)
+        options = FakeYoutubeDL.instances[0].options
+        self.assertNotIn("download_ranges", options)
+        self.assertNotIn("external_downloader_args", options)
+        self.assertNotIn("hls_use_mpegts", options)
+        self.assertTrue(options["no_color"])
+
+    def test_ansi_codes_are_stripped_from_error_messages(self):
+        FakeYoutubeDL.error = RuntimeError("\x1b[0;31mERROR:\x1b[0m Private video")
+        with self.assertRaises(RuntimeError) as ctx:
+            downloader.download_media("https://youtu.be/private", self.temp)
+        self.assertNotIn("\x1b[", str(ctx.exception))
+        self.assertIn("приватное", str(ctx.exception))
 
     def test_reuse_cached_false_ignores_existing_file(self):
         cached = os.path.join(self.temp, "abc123.mp4")

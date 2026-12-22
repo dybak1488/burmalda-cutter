@@ -7,6 +7,8 @@ downloaded file and honours a caller-provided stop event.
 
 import glob
 import os
+import re
+import subprocess
 from urllib.parse import parse_qs, urlsplit
 
 try:  # the UI reports a clear message instead of failing to import
@@ -72,6 +74,28 @@ def _usable_file(path):
     except OSError:
         pass
     return None
+
+
+def _convert_ts_to_mp4(path, ffmpeg_bin=None):
+    """Remux an mpegts live chunk into mp4 without re-encoding when possible."""
+    source = _usable_file(path)
+    if source is None or not source.lower().endswith(".ts"):
+        return source
+    target = os.path.splitext(source)[0] + ".mp4"
+    cmd = [ffmpeg_bin or "ffmpeg", "-y", "-i", source, "-c", "copy",
+           "-movflags", "+faststart", target]
+    try:
+        completed = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=300)
+        if completed.returncode == 0 and _usable_file(target):
+            try:
+                os.remove(source)
+            except OSError:
+                pass
+            return os.path.abspath(target)
+    except Exception:
+        pass
+    return source
 
 
 def _url_id_hints(url):
@@ -172,9 +196,17 @@ def _notify_cached(progress_cb, path):
             pass
 
 
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text):
+    """Drop terminal colour sequences yt-dlp/ffmpeg may leave inside messages."""
+    return ANSI_ESCAPE_RE.sub("", str(text or ""))
+
+
 def _friendly_error(message):
     """Translate yt-dlp's English errors into actionable Russian text."""
-    text = str(message or "").strip()
+    text = strip_ansi(message).strip()
     lowered = text.lower()
     if any(marker in lowered for marker in ("private video", "sign in", "log in",
                                             "members-only", "requires authentication",
@@ -194,8 +226,10 @@ def download_media(url, output_dir, quality="1080p", ffmpeg_bin=None,
                    reuse_cached=True):
     """Download `url` into `output_dir` and return the absolute path of the video.
 
-    `capture_seconds` limits a live stream capture to a single time range (yt-dlp's
-    download_ranges), which lets the farm grab a finite fragment of an ongoing broadcast.
+    `capture_seconds` records a finite chunk of a live stream. Live HLS captures avoid
+    yt-dlp's ``download_ranges`` (it crashes FFmpeg with code 3199971767 on Twitch);
+    instead ffmpeg gets ``-t`` via ``external_downloader_args`` while ``hls_use_mpegts``
+    keeps the transport stream closable when the limit or stop event hits.
     `reuse_cached=False` skips the id-based cache lookup, so a new live stream on the same
     channel URL is never replaced by an older download.
 
@@ -218,6 +252,7 @@ def download_media(url, output_dir, quality="1080p", ffmpeg_bin=None,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
+        "no_color": True,
         "retries": 5,
         "fragment_retries": 5,
         "socket_timeout": 30,
@@ -238,8 +273,14 @@ def download_media(url, output_dir, quality="1080p", ffmpeg_bin=None,
         except (TypeError, ValueError):
             limit = 0.0
         if limit > 0:
-            options["download_ranges"] = (
-                lambda info, ydl, end=limit: [{"start_time": 0.0, "end_time": end}])
+            # Twitch live HLS + download_ranges aborts FFmpeg (code 3199971767).
+            # Use the external ffmpeg input limit and mpegts so the chunk is always closed.
+            options["hls_use_mpegts"] = True
+            options["live_from_start"] = False
+            options["external_downloader_args"] = {
+                "ffmpeg_i": ["-t", "%.1f" % limit],
+            }
+            options.pop("download_ranges", None)
 
     before_temp = _incomplete_temp_files(output_dir)
     prepared = None
@@ -267,5 +308,7 @@ def download_media(url, output_dir, quality="1080p", ffmpeg_bin=None,
 
     usable = _usable_file(prepared)
     if usable is not None:
+        if usable.lower().endswith(".ts"):
+            usable = _convert_ts_to_mp4(usable, ffmpeg_bin)
         return usable
     raise RuntimeError("Загрузка завершилась, но видеофайл не найден в папке загрузок.")

@@ -133,6 +133,7 @@ class LiveInfoTests(unittest.TestCase):
         ydl = FakeYDL.instances[0]
         self.assertEqual(ydl.calls, [("https://www.youtube.com/@user/live", False)])
         self.assertTrue(ydl.options["skip_download"])
+        self.assertTrue(ydl.options["no_color"])
 
     def test_check_channel_live_scans_entries_for_live_item(self):
         FakeYDL.instances = []

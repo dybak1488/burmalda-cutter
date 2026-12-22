@@ -29,6 +29,7 @@ MAX_EVENTS = 200
 # downloads and pipeline runs short while the rest of the broadcast stays live.
 DEFAULT_STREAM_CHUNK_SECONDS = 600.0
 CHANNEL_SPLIT_RE = re.compile(r"[\s,;]+")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 class ChannelError(ValueError):
@@ -166,6 +167,7 @@ def check_channel_live(url, yt_dlp_module=None, timeout=30):
     options = {
         "quiet": True,
         "no_warnings": True,
+        "no_color": True,
         "skip_download": True,
         "noplaylist": True,
         "socket_timeout": timeout,
@@ -209,7 +211,7 @@ class FarmState:
         if not self.path or not os.path.isfile(self.path):
             return
         try:
-            with open(self.path, "r", encoding="utf-8") as handle:
+            with open(self.path, "r", encoding="utf-8", errors="replace") as handle:
                 data = json.load(handle)
         except (OSError, ValueError):
             return
@@ -246,7 +248,7 @@ class FarmState:
             directory = os.path.dirname(os.path.abspath(self.path))
             os.makedirs(directory, exist_ok=True)
             temp_path = "%s.%s.tmp" % (self.path, os.getpid())
-            with open(temp_path, "w", encoding="utf-8") as handle:
+            with open(temp_path, "w", encoding="utf-8", errors="replace") as handle:
                 json.dump(payload, handle, ensure_ascii=False, indent=2)
             os.replace(temp_path, self.path)
         except OSError:
@@ -349,7 +351,7 @@ class FarmMonitor:
     def log(self, message):
         if self.on_log is not None:
             try:
-                self.on_log(str(message))
+                self.on_log(ANSI_ESCAPE_RE.sub("", str(message)))
             except Exception:
                 pass
 

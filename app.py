@@ -132,6 +132,7 @@ MOTION_KEYFRAMES_ONLY = True
 
 # Flags required for a browser / social-media friendly MP4
 OUTPUT_VIDEO_FLAGS = ["-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def _popen_ffmpeg(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, log_level="error"):
@@ -686,7 +687,7 @@ def load_analysis_cache(fingerprint: str, start: float, duration,
     if not path or not os.path.isfile(path):
         return None
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
             data = json.load(handle)
         if data.get("version") != CACHE_VERSION:
             return None
@@ -729,7 +730,7 @@ def save_analysis_cache(fingerprint, start, duration, words, segments,
     }
     tmp_path = path + ".tmp"
     try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
+        with open(tmp_path, "w", encoding="utf-8", errors="replace") as handle:
             json.dump(payload, handle, ensure_ascii=False)
         os.replace(tmp_path, path)
     except Exception:
@@ -1021,7 +1022,7 @@ def load_dotenv(path: str) -> int:
     try:
         if not os.path.isfile(path):
             return 0
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
             for raw_line in handle:
                 line = raw_line.strip()
                 if not line or line.startswith("#") or "=" not in line:
@@ -1160,7 +1161,7 @@ def load_llm_verdict(model: str, text: str, provider: str = "", custom_rules: st
     path = _llm_cache_path(model, text, provider, custom_rules, viral_hooks, llm_vision)
     try:
         if os.path.isfile(path):
-            with open(path, "r", encoding="utf-8") as handle:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
                 data = json.load(handle)
             if not isinstance(data, dict) or data.get("version") != LLM_CACHE_VERSION:
                 return None
@@ -1184,7 +1185,7 @@ def save_llm_verdict(model: str, text: str, verdict: dict, provider: str = "",
                    "start_offset": _validated_offset(verdict.get("start_offset")),
                    "end_offset": _validated_offset(verdict.get("end_offset"))}
         path = _llm_cache_path(model, text, provider, custom_rules, viral_hooks, llm_vision)
-        with open(path, "w", encoding="utf-8") as handle:
+        with open(path, "w", encoding="utf-8", errors="replace") as handle:
             json.dump(payload, handle, ensure_ascii=False)
     except Exception:
         pass
@@ -4279,7 +4280,7 @@ def _normalise_preset(values) -> dict:
 def load_presets(path=None) -> dict:
     """{name: normalised settings}. A missing or broken file is simply "no presets"."""
     try:
-        with open(_presets_path(path), "r", encoding="utf-8") as handle:
+        with open(_presets_path(path), "r", encoding="utf-8", errors="replace") as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         return {}
@@ -4299,7 +4300,7 @@ def save_presets(presets, path=None) -> None:
     if folder:
         os.makedirs(folder, exist_ok=True)
     tmp_path = target + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as handle:
+    with open(tmp_path, "w", encoding="utf-8", errors="replace") as handle:
         json.dump(presets, handle, ensure_ascii=False, indent=2, sort_keys=True)
     os.replace(tmp_path, target)
 
@@ -4472,7 +4473,7 @@ def _history_post_text(record):
     try:
         if (os.path.isfile(sidecar) and not os.path.islink(sidecar)
                 and os.path.getsize(sidecar) <= 64 * 1024):
-            with open(sidecar, encoding="utf-8") as handle:
+            with open(sidecar, encoding="utf-8", errors="replace") as handle:
                 return handle.read(4000).strip()
     except (OSError, UnicodeDecodeError):
         pass
@@ -4944,7 +4945,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 f"Dialogue: 0,{format_ass_timestamp(seg_start)},{format_ass_timestamp(seg_end)},Default,,0,0,0,,{text}"
             )
 
-    with open(output_ass_path, "w", encoding="utf-8") as f:
+    with open(output_ass_path, "w", encoding="utf-8", errors="replace") as f:
         f.write(ass_header + "\n".join(events))
 
 
@@ -5569,7 +5570,7 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
             if post_text:
                 try:
                     with open(os.path.splitext(output)[0] + ".txt", "w",
-                              encoding="utf-8") as handle:
+                              encoding="utf-8", errors="replace") as handle:
                         handle.write(post_text + "\n")
                 except OSError:
                     pass                     # the MP4 is already rendered; the post is optional
@@ -6262,7 +6263,7 @@ def make_clips_feed():
     """Gradio 6 preserves keyed video nodes; older HTML APIs retain stable file URLs."""
     kwargs = {}
     if "js_on_load" in inspect.signature(gr.HTML).parameters:
-        with open(os.path.join(CURRENT_DIR, "ui", "clip_feed.js"), encoding="utf-8") as handle:
+        with open(os.path.join(CURRENT_DIR, "ui", "clip_feed.js"), encoding="utf-8", errors="replace") as handle:
             kwargs = dict(html_template='<div class="bc-live-cards"></div>',
                           js_on_load=handle.read())
     return gr.HTML(value="", elem_id="live-clips", **kwargs)
@@ -6610,10 +6611,11 @@ class _FarmRuntime:
         self.last_error = ""
 
     def log(self, message):
-        line = time.strftime("%H:%M:%S ") + str(message)
+        message = ANSI_ESCAPE_RE.sub("", str(message))
+        line = time.strftime("%H:%M:%S ") + message
         with self.log_lock:
             self.log_lines.append(line)
-        print("[farm] " + str(message))
+        print("[farm] " + message)
 
     def _on_live(self, channel, info):
         self.log("📡 В эфире: %s — %s"
@@ -7050,7 +7052,7 @@ def load_custom_css():
     """Load the Glassmorphism stylesheet from ui/theme.css at startup."""
     css_path = os.path.join(CURRENT_DIR, "ui", "theme.css")
     try:
-        with open(css_path, encoding="utf-8") as handle:
+        with open(css_path, encoding="utf-8", errors="replace") as handle:
             return handle.read()
     except OSError:
         return ""
