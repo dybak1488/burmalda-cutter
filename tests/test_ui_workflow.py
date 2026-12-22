@@ -255,7 +255,7 @@ class WiringTests(unittest.TestCase):
         functions = list(app.demo.fns.values())
         process = next(fn for fn in functions if fn.fn is app.process_video)
         splitter = next(fn for fn in functions if fn.fn is app.split_pipeline_payload)
-        self.assertEqual(len(process.inputs), 33)
+        self.assertEqual(len(process.inputs), 35)
         self.assertEqual(len(process.outputs), 2)
         self.assertIs(process.outputs[0], splitter.inputs[0])
         self.assertEqual(len(splitter.outputs), 2)

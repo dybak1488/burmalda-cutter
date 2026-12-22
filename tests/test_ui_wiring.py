@@ -47,6 +47,8 @@ EXPECTED_WIRING = [
     ("tg_enabled", "Checkbox"),
     ("tg_bot_token", "Textbox"),
     ("tg_chat_id", "Textbox"),
+    ("midroll_enabled", "Checkbox"),
+    ("midroll_path", "Textbox"),
 ]
 
 
@@ -91,10 +93,11 @@ class ProcessVideoSignatureTests(unittest.TestCase):
         for name, widget in zip(params, widgets):
             if type(widget).__name__ == "Checkbox":
                 self.assertIn(name, {"webcam_face_center", "use_llm", "llm_vision", "uniquify",
-                                     "burn_hook_title", "viral_hooks", "tg_enabled"},
+                                     "burn_hook_title", "viral_hooks", "tg_enabled",
+                                     "midroll_enabled"},
                               "чекбокс подан в параметр %r" % name)
             if name in {"webcam_face_center", "use_llm", "llm_vision", "uniquify", "burn_hook_title",
-                       "viral_hooks", "tg_enabled"}:
+                       "viral_hooks", "tg_enabled", "midroll_enabled"}:
                 self.assertEqual(type(widget).__name__, "Checkbox",
                                  "в параметр %r подан %s" % (name, type(widget).__name__))
 

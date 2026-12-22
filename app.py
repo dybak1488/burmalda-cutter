@@ -27,7 +27,7 @@ from bisect import bisect_left, bisect_right
 from collections import deque
 from moments.scoring import CandidateScorer, PROFILES, DEFAULT_PROFILE
 from moments import output_history, editing, downloader, farm, telegram_sender
-from moments import chat_peaks, vision_frames
+from moments import chat_peaks, vision_frames, midroll as midroll_module
 from moments.telegram_sender import send_clip_to_telegram
 from moments.retention import (
     DEFAULT_RETENTION_STYLE,
@@ -4670,7 +4670,8 @@ def render_review_selection(selected, clip_format, crop_offset, layout_mode, web
                             dictionary_text, profile_label, uniquify=False, burn_hook_title=False,
                             viral_hooks=False, custom_rules="", post_template="",
                             retention_style=None, tg_enabled=False, tg_bot_token="",
-                            tg_chat_id="", request: gr.Request = None):
+                            tg_chat_id="", midroll_enabled=False, midroll_path="",
+                            request: gr.Request = None):
     try:
         session = _review_session(request)
         settings = snapshot_render_settings(
@@ -4678,7 +4679,7 @@ def render_review_selection(selected, clip_format, crop_offset, layout_mode, web
             webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
             subtitle_font_size, margin_v, dictionary_text, profile_label, uniquify,
             burn_hook_title, viral_hooks, custom_rules, post_template, retention_style,
-            tg_enabled, tg_bot_token, tg_chat_id)
+            tg_enabled, tg_bot_token, tg_chat_id, midroll_enabled, midroll_path)
         job = _REVIEW_JOBS.get(session)
     except ValueError as error:
         yield "⚠️ " + html.escape(str(error)), []
@@ -4766,7 +4767,8 @@ def rerender_history_clip(clip_format, crop_offset, layout_mode, webcam_pos, web
                           profile_label, uniquify=False, burn_hook_title=False,
                           viral_hooks=False, custom_rules="", post_template="",
                           retention_style=None, tg_enabled=False, tg_bot_token="",
-                          tg_chat_id="", request: gr.Request = None):
+                          tg_chat_id="", midroll_enabled=False, midroll_path="",
+                          request: gr.Request = None):
     try:
         session = _review_session(request)
         settings = snapshot_render_settings(
@@ -4774,7 +4776,7 @@ def rerender_history_clip(clip_format, crop_offset, layout_mode, webcam_pos, web
             webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
             subtitle_font_size, margin_v, dictionary_text, profile_label, uniquify,
             burn_hook_title, viral_hooks, custom_rules, post_template, retention_style,
-            tg_enabled, tg_bot_token, tg_chat_id)
+            tg_enabled, tg_bot_token, tg_chat_id, midroll_enabled, midroll_path)
         _HISTORY_JOBS.get(session)
     except ValueError as error:
         yield "⚠️ %s Сначала нажмите «Загрузить для правки»." % html.escape(str(error)), []
@@ -5434,7 +5436,8 @@ def snapshot_render_settings(clip_format, crop_offset, layout_mode, webcam_pos, 
                              subtitle_style, subtitle_font_size, margin_v, dictionary_text, profile_label,
                              uniquify=False, burn_hook_title=False, viral_hooks=False,
                              custom_rules="", post_template="", retention_style=None,
-                             tg_enabled=False, tg_bot_token="", tg_chat_id=""):
+                             tg_enabled=False, tg_bot_token="", tg_chat_id="",
+                             midroll_enabled=False, midroll_path=""):
     settings = _normalise_preset(dict(zip(PRESET_FIELDS, [
         clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
         webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size,
@@ -5448,6 +5451,8 @@ def snapshot_render_settings(clip_format, crop_offset, layout_mode, webcam_pos, 
     settings["tg_enabled"] = bool(tg_enabled)
     settings["tg_bot_token"] = str(tg_bot_token or "").strip()
     settings["tg_chat_id"] = str(tg_chat_id or "").strip()
+    settings["midroll_enabled"] = bool(midroll_enabled)
+    settings["midroll_path"] = str(midroll_path or "").strip()
     return settings
 
 
@@ -5464,6 +5469,16 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
     if disk_error:
         yield disk_error, []
         return
+    midroll_enabled = bool(settings.get("midroll_enabled"))
+    midroll_path = str(settings.get("midroll_path") or "").strip().strip('"')
+    if midroll_enabled:
+        if not midroll_path or not os.path.isfile(midroll_path):
+            yield ("⚠️ Партнёрский мидролл не найден: "
+                   + html.escape(midroll_path or "(путь не указан)")), []
+            return
+        if os.path.splitext(midroll_path)[1].lower() not in (".mp4", ".mov"):
+            yield "⚠️ Партнёрский мидролл должен быть видеофайлом .mp4 или .mov.", []
+            return
     results, failures = [], []
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:8]
     clip_format = settings["clip_format"]
@@ -5518,6 +5533,35 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
             render_clip_ffmpeg(video_path=job["working_video"], start_t=clip["start"], end_t=clip["end"],
                                ass_path=ass_file, output_mp4=output, progress_cb=clip_progress,
                                temp_dir=job.get("temp_dir"), **geometry)
+            midroll_extra = 0.0
+            if midroll_enabled:
+                midroll_tmp = os.path.join(
+                    os.path.dirname(output),
+                    ".%s.%s.midroll.mp4" % (os.path.splitext(os.path.basename(output))[0],
+                                            uuid.uuid4().hex[:8]))
+                try:
+                    midroll_duration = probe_video_duration(midroll_path)
+                    if midroll_duration is None:
+                        midroll_duration = midroll_module.probe_duration(
+                            midroll_path, FFMPEG_BIN)
+                    midroll_info = midroll_module.insert_midroll(
+                        output, midroll_path, midroll_tmp,
+                        target_w=target_w, target_h=target_h,
+                        clip_duration=clip["end"] - clip["start"],
+                        main_has_audio=probe_has_audio(output),
+                        midroll_has_audio=probe_has_audio(midroll_path),
+                        midroll_duration=midroll_duration,
+                        ffmpeg_bin=FFMPEG_BIN,
+                        runner=run_ffmpeg_with_progress,
+                        progress_cb=clip_progress)
+                    os.replace(midroll_tmp, output)
+                    midroll_extra = midroll_info["midroll_duration"]
+                finally:
+                    if os.path.exists(midroll_tmp):
+                        try:
+                            os.remove(midroll_tmp)
+                        except OSError:
+                            pass
             post_text = "\n\n".join(part for part in (
                 str(clip.get("title") or "").strip(),
                 str(settings.get("post_template") or "").strip()) if part)
@@ -5544,7 +5588,8 @@ def render_prepared_clips(job, clips, settings, progress=None, status=""):
                     telegram_note = "⚠️ Telegram: не заданы токен бота или Chat ID."
                     status += " " + html.escape(telegram_note)
             result = dict(path=output, score=clip["score"], index=index,
-                          duration=round(clip["end"] - clip["start"], 1), title=clip.get("title", ""),
+                          duration=round(clip["end"] - clip["start"] + midroll_extra, 1),
+                          title=clip.get("title", ""),
                           start=clip["start"], end=clip["end"], format=clip_format,
                           mode=job["mode"], profile=settings.get("profile", job["profile"]),
                           post_text=post_text, telegram=telegram_note)
@@ -5608,6 +5653,8 @@ def process_video(
     tg_enabled=False,
     tg_bot_token="",
     tg_chat_id="",
+    midroll_enabled=False,
+    midroll_path="",
     progress=gr.Progress()
 ):
     """Main pipeline handling video processing step by step with optional manual time range restriction.
@@ -5642,6 +5689,8 @@ def process_video(
     tg_enabled = bool(tg_enabled)
     tg_bot_token = str(tg_bot_token or "").strip()
     tg_chat_id = str(tg_chat_id or "").strip()
+    midroll_enabled = bool(midroll_enabled)
+    midroll_path = str(midroll_path or "").strip().strip('"')
 
     STOP_EVENT.clear()
 
@@ -6079,6 +6128,8 @@ def process_video(
         settings["tg_enabled"] = tg_enabled
         settings["tg_bot_token"] = tg_bot_token
         settings["tg_chat_id"] = tg_chat_id
+        settings["midroll_enabled"] = midroll_enabled
+        settings["midroll_path"] = midroll_path
         job = dict(source=raw_path, working_video=working_video, temp_dir=temp_dir, words=words,
                    fingerprint=fingerprint, minimum=range_min_limit, maximum=effective_duration,
                    clips=[dict(clip) for clip in clips_meta], settings=settings,
@@ -6452,6 +6503,8 @@ FARM_PROCESS_DEFAULTS = {
     "tg_enabled": False,
     "tg_bot_token": "",
     "tg_chat_id": "",
+    "midroll_enabled": False,
+    "midroll_path": "",
 }
 
 
@@ -6473,6 +6526,8 @@ def farm_process_kwargs(video_path, options):
     kwargs["tg_enabled"] = bool(kwargs.get("tg_enabled"))
     kwargs["tg_bot_token"] = str(kwargs.get("tg_bot_token") or "").strip()
     kwargs["tg_chat_id"] = str(kwargs.get("tg_chat_id") or "").strip()
+    kwargs["midroll_enabled"] = bool(kwargs.get("midroll_enabled"))
+    kwargs["midroll_path"] = str(kwargs.get("midroll_path") or "").strip()
     kwargs["llm_vision"] = bool(kwargs.get("llm_vision"))
     return kwargs
 
@@ -6872,6 +6927,7 @@ def start_farm(channels_text, interval_seconds=60, capture_seconds=900, quality=
                custom_rules="", viral_hooks=False, uniquify=False,
                retention_style=PRESET_FALLBACKS["retention_style"],
                tg_enabled=False, tg_bot_token="", tg_chat_id="",
+               midroll_enabled=False, midroll_path="",
                farm_stream_chunks=True, stream_chunks=None):
     global _FARM
     try:
@@ -6933,6 +6989,8 @@ def start_farm(channels_text, interval_seconds=60, capture_seconds=900, quality=
         "tg_enabled": bool(tg_enabled),
         "tg_bot_token": str(tg_bot_token or "").strip(),
         "tg_chat_id": str(tg_chat_id or "").strip(),
+        "midroll_enabled": bool(midroll_enabled),
+        "midroll_path": str(midroll_path or "").strip(),
         "stream_chunks": bool(farm_stream_chunks if stream_chunks is None else stream_chunks),
         "farm_stream_chunks": bool(farm_stream_chunks if stream_chunks is None else stream_chunks),
     }
@@ -7851,6 +7909,22 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                                   "и в карточке с кнопкой копирования")
                         )
                     with gr.Group(elem_classes=["sub-card"]):
+                        gr.Markdown("📢 Партнёрский мидролл (вставка в середину)",
+                                    elem_classes=["panel-title"])
+                        midroll_enabled = gr.Checkbox(
+                            value=False,
+                            label="Вставлять видео-мидролл в середину клипа",
+                            info=("Вставляет интеграцию в середину клипа (до 40-й сек) "
+                                  "с паузой основного ролика, без ускорения и искажений")
+                        )
+                        midroll_path = gr.Textbox(
+                            value="",
+                            label="Путь к файлу интеграции (.mp4/.mov)",
+                            placeholder=r"C:\Video\midroll.mp4",
+                            info=("Вставляет интеграцию в середину клипа (до 40-й сек) "
+                                  "с паузой основного ролика, без ускорения и искажений")
+                        )
+                    with gr.Group(elem_classes=["sub-card"]):
                         gr.Markdown("📨 Telegram", elem_classes=["panel-title"])
                         tg_enabled = gr.Checkbox(
                             value=False,
@@ -8086,7 +8160,9 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
             retention_style,
             tg_enabled,
             tg_bot_token,
-            tg_chat_id
+            tg_chat_id,
+            midroll_enabled,
+            midroll_path
         ],
         outputs=[pipeline_payload, file_output]
     )
@@ -8099,7 +8175,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
                        subtitle_style, subtitle_font_size, margin_v, dictionary_text,
                        content_profile, uniquify, burn_hook_title, viral_hooks,
                        llm_custom_rules, post_template, retention_style,
-                       tg_enabled, tg_bot_token, tg_chat_id]
+                       tg_enabled, tg_bot_token, tg_chat_id, midroll_enabled, midroll_path]
     cut_event.then(fn=show_review,
                    outputs=[review_selection, review_current, review_status, review_player])
     review_current.change(fn=review_preview, inputs=[review_current], outputs=[review_player],
@@ -8134,7 +8210,7 @@ with gr.Blocks(title="🎬 BurmaldaCutter — нарезка клипов") as d
         burn_hook_title, post_template, review_enabled, use_llm, llm_provider,
         llm_model, llm_base_url, llm_key_input, llm_vision, llm_custom_rules,
         viral_hooks, uniquify, retention_style, tg_enabled, tg_bot_token,
-        tg_chat_id, farm_stream_chunks,
+        tg_chat_id, midroll_enabled, midroll_path, farm_stream_chunks,
     ]
     tg_test_btn.click(fn=send_telegram_test, inputs=[tg_bot_token, tg_chat_id],
                       outputs=[tg_test_status])
