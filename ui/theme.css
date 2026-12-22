@@ -22,17 +22,52 @@
 
 /* ---------- canvas ---------- */
 body, .gradio-container {
-    background:
-        radial-gradient(1100px 720px at 8% -12%, rgba(99, 102, 241, 0.26), transparent 62%),
-        radial-gradient(900px 640px at 96% -4%, rgba(34, 211, 238, 0.16), transparent 58%),
-        radial-gradient(1000px 760px at 50% 118%, rgba(99, 102, 241, 0.14), transparent 64%),
-        var(--bc-bg) !important;
-    background-attachment: fixed !important;
     color: var(--bc-text) !important;
     font-family: 'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     -webkit-font-smoothing: antialiased;
 }
+body {
+    position: relative;
+    background:
+        radial-gradient(900px 620px at 12% 8%, rgba(139, 92, 246, 0.35), transparent 62%),
+        radial-gradient(820px 560px at 88% 30%, rgba(34, 211, 238, 0.28), transparent 58%),
+        radial-gradient(700px 520px at 50% 105%, rgba(99, 102, 241, 0.20), transparent 64%),
+        var(--bc-bg) !important;
+    background-attachment: fixed !important;
+    min-height: 100vh;
+}
+
+/* Bright aurora blobs behind the translucent glass panels: saturated violet
+   #7c3aed, bright cyan #06b6d4 and pink #ec4899. They stay behind the UI and
+   glow through the frosted cards. */
+body::before, body::after {
+    content: "";
+    position: fixed;
+    pointer-events: none;
+    z-index: 0;
+    filter: blur(110px);
+    border-radius: 999px;
+}
+body::before {
+    inset: -18vh auto auto -14vw;
+    width: 62vw;
+    height: 62vw;
+    background:
+        radial-gradient(closest-side, rgba(124, 58, 237, 0.35) 0%, rgba(124, 58, 237, 0.16) 55%, transparent 100%),
+        radial-gradient(closest-side at 78% 74%, rgba(6, 182, 212, 0.32) 0%, rgba(6, 182, 212, 0.12) 55%, transparent 100%);
+}
+body::after {
+    inset: auto -16vw -22vh auto;
+    width: 58vw;
+    height: 58vw;
+    background:
+        radial-gradient(closest-side, rgba(236, 72, 153, 0.28) 0%, rgba(236, 72, 153, 0.12) 55%, transparent 100%),
+        radial-gradient(closest-side at 22% 24%, rgba(124, 58, 237, 0.3) 0%, rgba(124, 58, 237, 0.1) 55%, transparent 100%);
+}
 .gradio-container {
+    position: relative;
+    z-index: 1;
+    background: transparent !important;
     max-width: 1580px !important;
     margin: 0 auto !important;
     padding: 24px 24px 56px !important;
@@ -160,12 +195,23 @@ body, .gradio-container {
 .preset-panel,
 .review-card, .history-card, .bc-clip-card {
     position: relative;
-    background: rgba(15, 23, 42, 0.58) !important;
-    backdrop-filter: blur(18px) saturate(140%);
-    -webkit-backdrop-filter: blur(18px) saturate(140%);
-    border: 1px solid rgba(255, 255, 255, 0.09) !important;
-    box-shadow: 0 24px 60px -34px rgba(2, 6, 23, 0.95),
-                inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.09), rgba(15, 23, 42, 0.35)) !important;
+    backdrop-filter: blur(22px) saturate(160%) !important;
+    -webkit-backdrop-filter: blur(22px) saturate(160%) !important;
+    border: 1px solid rgba(255, 255, 255, 0.14) !important;
+    border-top: 1px solid rgba(255, 255, 255, 0.28) !important;
+    border-left-color: rgba(255, 255, 255, 0.20) !important;
+    box-shadow: 0 24px 48px -12px rgba(0, 0, 0, 0.65),
+                inset 0 1px 1px rgba(255, 255, 255, 0.18) !important;
+}
+/* Gradio 6 wraps every widget in its own surfaces; keep them invisible so the
+   glass card is what shows through, not stacked opaque sub-panels. */
+.sub-card .block, .sub-card .form, .sub-card .wrap, .sub-card .gr-box,
+.preset-panel .block, .preset-panel .form, .preset-panel .wrap,
+.review-card .block, .review-card .form, .history-card .block, .history-card .form {
+    background: transparent !important;
+    background-color: transparent !important;
+    box-shadow: none !important;
 }
 .gradio-container .sub-card, .sub-card {
     padding: 18px 20px !important;
@@ -227,8 +273,8 @@ body, .gradio-container {
 /* ---------- input fields: dark glass wells with a calm focus ring ---------- */
 .gradio-container input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
 .gradio-container textarea {
-    background: rgba(5, 8, 17, 0.66) !important;
-    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+    background: rgba(6, 10, 20, 0.45) !important;
+    border: 1px solid rgba(255, 255, 255, 0.10) !important;
     border-radius: 12px !important;
     color: var(--bc-text) !important;
     padding: 10px 12px !important;
