@@ -1,0 +1,668 @@
+/* ==========================================================================
+   BurmaldaCutter — Glassmorphism theme
+   Deep midnight canvas + indigo/cyan aurora + frosted glass cards.
+   ========================================================================== */
+
+:root {
+    --bc-bg: #050811;
+    --bc-panel: rgba(15, 23, 42, 0.58);
+    --bc-panel-solid: #0d1424;
+    --bc-input: rgba(7, 11, 20, 0.72);
+    --bc-line: rgba(255, 255, 255, 0.09);
+    --bc-line-strong: rgba(255, 255, 255, 0.16);
+    --bc-indigo: #6366f1;
+    --bc-primary: #4f46e5;
+    --bc-cyan: #22d3ee;
+    --bc-text: #e6ecf7;
+    --bc-muted: #94a3b8;
+    --bc-glass-blur: blur(18px) saturate(140%);
+    --bc-glass-shadow: 0 24px 60px -34px rgba(2, 6, 23, 0.95),
+                       inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* ---------- canvas ---------- */
+body, .gradio-container {
+    background:
+        radial-gradient(1100px 720px at 8% -12%, rgba(99, 102, 241, 0.26), transparent 62%),
+        radial-gradient(900px 640px at 96% -4%, rgba(34, 211, 238, 0.16), transparent 58%),
+        radial-gradient(1000px 760px at 50% 118%, rgba(99, 102, 241, 0.14), transparent 64%),
+        var(--bc-bg) !important;
+    background-attachment: fixed !important;
+    color: var(--bc-text) !important;
+    font-family: 'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    -webkit-font-smoothing: antialiased;
+}
+.gradio-container {
+    max-width: 1580px !important;
+    margin: 0 auto !important;
+    padding: 24px 24px 56px !important;
+    /* repaint Gradio's own surfaces, not only the page background */
+    --block-background-fill: transparent;
+    --background-fill-primary: rgba(15, 23, 42, 0.55);
+    --background-fill-secondary: var(--bc-input);
+    --border-color-primary: var(--bc-line);
+    --border-color-accent: rgba(34, 211, 238, 0.5);
+    --body-text-color: #e6ecf7;
+    --body-text-color-subdued: #94a3b8;
+    --block-label-text-color: #a5b4fc;
+    --block-info-text-color: #8090a8;
+    --block-title-text-color: #e6ecf7;
+    --input-background-fill: var(--bc-input);
+    --input-border-color: var(--bc-line);
+    --button-secondary-background-fill: rgba(30, 41, 59, 0.72);
+    --button-secondary-text-color: #e2e8f0;
+    --button-secondary-border-color: rgba(255, 255, 255, 0.12);
+    --table-border-color: var(--bc-line);
+    --checkbox-background-color-selected: #6366f1;
+    --slider-color: #6366f1;
+    --color-accent: #6366f1;
+    --color-accent-soft: rgba(99, 102, 241, 0.18);
+}
+.gradio-container .block {
+    background: transparent !important;
+    border-color: rgba(255, 255, 255, 0.08) !important;
+}
+.gradio-container .form {
+    background: transparent !important;
+    border-color: transparent !important;
+    overflow: visible !important;
+}
+.gradio-container h1, .gradio-container h2, .gradio-container h3, .gradio-container h4 {
+    letter-spacing: -0.015em;
+}
+
+/* ---------- studio header ---------- */
+.studio-header {
+    position: relative;
+    overflow: hidden;
+    padding: 28px 30px !important;
+    margin-bottom: 18px !important;
+    border-radius: 26px !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+    background:
+        linear-gradient(125deg, rgba(99, 102, 241, 0.22), rgba(15, 23, 42, 0.58) 52%, rgba(34, 211, 238, 0.12)),
+        rgba(15, 23, 42, 0.58) !important;
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    box-shadow: var(--bc-glass-shadow),
+                0 0 90px -50px rgba(99, 102, 241, 0.9);
+}
+.studio-header::after {
+    content: "";
+    position: absolute;
+    inset: auto -12% -80% 38%;
+    height: 240px;
+    background: radial-gradient(closest-side, rgba(34, 211, 238, 0.24), transparent 72%);
+    pointer-events: none;
+}
+.studio-header h1, .studio-header p, .studio-header .prose {
+    position: relative;
+    z-index: 1;
+    margin: 0 !important;
+}
+.studio-header h1 {
+    font-size: 32px !important;
+    font-weight: 900 !important;
+    letter-spacing: -0.025em !important;
+    line-height: 1.15 !important;
+    background: linear-gradient(92deg, #ffffff 8%, #a5b4fc 54%, #67e8f9 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent !important;
+    -webkit-text-fill-color: transparent;
+}
+.studio-header p {
+    color: #a8b6cc !important;
+    font-size: 14.5px !important;
+    line-height: 1.55 !important;
+    margin-top: 6px !important;
+    max-width: 92ch;
+}
+
+/* glass badges */
+.studio-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 9px;
+    margin-top: 16px;
+}
+.studio-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    text-decoration: none !important;
+    color: #dbe4ff;
+    background: rgba(15, 23, 42, 0.52);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1),
+                0 8px 22px -16px rgba(99, 102, 241, 0.9);
+    backdrop-filter: blur(12px) saturate(130%);
+    -webkit-backdrop-filter: blur(12px) saturate(130%);
+    transition: transform 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.studio-badge:hover {
+    color: #fff;
+    border-color: rgba(34, 211, 238, 0.55);
+    transform: translateY(-1px);
+}
+
+/* ---------- glass cards ----------
+   Cards stay overflow-visible so Gradio 6's in-flow dropdown option lists are
+   never clipped. Each card is its own stacking context (backdrop-filter), so
+   the card holding an open dropdown is raised with :focus-within / :has(). */
+.gradio-container .sub-card, .sub-card,
+.preset-panel,
+.review-card, .history-card, .bc-clip-card {
+    position: relative;
+    background: rgba(15, 23, 42, 0.58) !important;
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    border: 1px solid rgba(255, 255, 255, 0.09) !important;
+    box-shadow: 0 24px 60px -34px rgba(2, 6, 23, 0.95),
+                inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+.gradio-container .sub-card, .sub-card {
+    padding: 18px 20px !important;
+    margin-bottom: 14px !important;
+    border-radius: 20px !important;
+    overflow: visible !important;
+}
+.gradio-container .sub-card:focus-within,
+.gradio-container .preset-panel:focus-within,
+.gradio-container .review-card:focus-within,
+.gradio-container .history-card:focus-within,
+.gradio-container .sub-card:has([aria-expanded="true"]),
+.gradio-container .preset-panel:has([aria-expanded="true"]) {
+    z-index: 70;
+}
+.gradio-container .group, .gradio-container .gr-group {
+    background: transparent !important;
+    border-color: transparent !important;
+    overflow: visible !important;
+}
+.gradio-container .tabs, .gradio-container .tabitem, .gradio-container .tab-nav,
+.gradio-container .panel-box {
+    overflow: visible !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+}
+
+/* Gradio 6 renders the option list in-flow inside the dropdown; keep it above
+   every neighbouring card instead of letting the card background cover it. */
+.gradio-container .options, .gradio-container ul.options,
+.gradio-container [role="listbox"] {
+    z-index: 9999 !important;
+    background: rgba(8, 12, 24, 0.97) !important;
+    border: 1px solid rgba(255, 255, 255, 0.14) !important;
+    border-radius: 12px !important;
+    box-shadow: 0 24px 54px -18px rgba(0, 0, 0, 0.92),
+                inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+}
+.gradio-container .options li, .gradio-container ul.options li {
+    color: var(--bc-text) !important;
+}
+.gradio-container .options li:hover, .gradio-container ul.options li:hover,
+.gradio-container .options .selected, .gradio-container ul.options .selected {
+    background: rgba(99, 102, 241, 0.4) !important;
+}
+
+.panel-title, .panel-title p {
+    margin: 0 0 10px 0 !important;
+    font-size: 13px !important;
+    font-weight: 800 !important;
+    letter-spacing: 0.07em !important;
+    text-transform: uppercase !important;
+    color: #a5b4fc !important;
+}
+.panel-title p { display: inline-flex; align-items: center; gap: 8px; }
+
+/* ---------- input fields: dark glass wells with a calm focus ring ---------- */
+.gradio-container input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+.gradio-container textarea {
+    background: rgba(5, 8, 17, 0.66) !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+    border-radius: 12px !important;
+    color: var(--bc-text) !important;
+    padding: 10px 12px !important;
+    transition: border-color 0.18s ease, box-shadow 0.18s ease !important;
+}
+.gradio-container input:focus, .gradio-container textarea:focus {
+    border-color: rgba(34, 211, 238, 0.75) !important;
+    box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.14) !important;
+    outline: none !important;
+}
+.gradio-container label > span, .gradio-container .info {
+    color: var(--bc-muted) !important;
+}
+.gradio-container label > span {
+    font-weight: 600 !important;
+    letter-spacing: 0.01em;
+}
+.gradio-container .info {
+    font-size: 11.5px !important;
+    line-height: 1.4 !important;
+    color: #7c8aa3 !important;
+}
+.gradio-container input[type="range"] { accent-color: var(--bc-indigo); }
+.gradio-container .wrap { border-radius: 12px !important; }
+.gradio-container .secondary {
+    background: rgba(30, 41, 59, 0.72) !important;
+    border: 1px solid rgba(255, 255, 255, 0.12) !important;
+    color: #e2e8f0 !important;
+    border-radius: 12px !important;
+    transition: background 0.16s ease, border-color 0.16s ease !important;
+}
+.gradio-container .secondary:hover {
+    border-color: rgba(99, 102, 241, 0.6) !important;
+    background: rgba(49, 46, 129, 0.45) !important;
+}
+
+/* styled scrollbars */
+* {
+    scrollbar-width: thin;
+    scrollbar-color: #334155 transparent;
+}
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+    background: #334155;
+    border: 2px solid var(--bc-bg);
+    border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover { background: var(--bc-indigo); }
+
+/* ---------- tabs ---------- */
+.left-panel .tabs { margin-top: 12px; }
+.left-panel .tabs > .tab-nav, .gradio-container .tab-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px !important;
+    padding: 6px !important;
+    margin-bottom: 14px !important;
+    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    border-radius: 16px !important;
+    background: rgba(15, 23, 42, 0.45) !important;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+.left-panel .tab-nav button, .gradio-container .tab-nav button {
+    border: 1px solid transparent !important;
+    border-radius: 11px !important;
+    padding: 9px 13px !important;
+    font-size: 13px !important;
+    font-weight: 700 !important;
+    color: #9aa8be !important;
+    background: transparent !important;
+    transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease !important;
+}
+.left-panel .tab-nav button:hover, .gradio-container .tab-nav button:hover {
+    color: #e2e8f0 !important;
+    background: rgba(99, 102, 241, 0.14) !important;
+}
+.left-panel .tab-item { padding: 9px 12px !important; }
+.left-panel .tab-item.selected, .left-panel .tab-nav button.selected,
+.gradio-container .tab-nav button.selected {
+    color: #eef2ff !important;
+    background: linear-gradient(135deg, rgba(99, 102, 241, 0.38), rgba(34, 211, 238, 0.18)) !important;
+    border-color: rgba(165, 180, 252, 0.35) !important;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12),
+                0 10px 24px -18px rgba(34, 211, 238, 0.95) !important;
+}
+.left-panel .tabitem {
+    padding: 2px 2px 8px !important;
+    border: none !important;
+    background: transparent !important;
+}
+.left-panel label span { font-size: 12.5px !important; }
+.left-panel .sub-card .row { gap: 14px !important; }
+
+/* presets: compact strip above the tabs */
+.preset-panel {
+    padding: 14px 16px !important;
+    margin-bottom: 6px !important;
+    border-radius: 20px !important;
+    overflow: visible !important;
+}
+.preset-panel .row { gap: 10px !important; margin-bottom: 8px !important; }
+.preset-panel .row:last-child { margin-bottom: 0 !important; }
+.preset-panel .block { margin-bottom: 0 !important; }
+.preset-status, .preset-status p {
+    font-size: 12px !important;
+    line-height: 1.4 !important;
+    margin: 4px 0 0 0 !important;
+    color: var(--bc-muted) !important;
+    min-height: 0 !important;
+}
+
+/* ---------- action buttons ---------- */
+.action-row { gap: 12px !important; margin-top: 10px !important; align-items: stretch !important; }
+.action-row button { height: 56px !important; border-radius: 16px !important; }
+.accent-btn {
+    background: linear-gradient(120deg, #6366f1 0%, #8b5cf6 42%, #22d3ee 130%) !important;
+    background-size: 190% 190% !important;
+    border: 1px solid rgba(165, 180, 252, 0.4) !important;
+    color: #fff !important;
+    font-weight: 800 !important;
+    font-size: 17px !important;
+    letter-spacing: 0.01em !important;
+    transition: transform 0.16s ease, box-shadow 0.16s ease, background-position 0.35s ease !important;
+    box-shadow: 0 16px 38px -16px rgba(99, 102, 241, 0.9),
+                inset 0 1px 0 rgba(255, 255, 255, 0.24) !important;
+}
+.accent-btn:hover {
+    transform: translateY(-1px) !important;
+    background-position: 100% 50% !important;
+    box-shadow: 0 0 0 1px rgba(165, 180, 252, 0.4),
+                0 20px 48px -12px rgba(34, 211, 238, 0.55) !important;
+    animation: bc-pulse 1.8s ease-in-out infinite !important;
+}
+@keyframes bc-pulse {
+    0%, 100% { box-shadow: 0 0 0 1px rgba(165, 180, 252, 0.35), 0 16px 40px -14px rgba(34, 211, 238, 0.45); }
+    50% { box-shadow: 0 0 22px 2px rgba(99, 102, 241, 0.45), 0 20px 50px -12px rgba(34, 211, 238, 0.6); }
+}
+/* secondary primary buttons (render, rerender) use the indigo brand colour
+   instead of Gradio's orange; the gradient CTA keeps its own class */
+.gradio-container button.primary:not(.accent-btn),
+.gradio-container button[variant="primary"]:not(.accent-btn) {
+    background: linear-gradient(135deg, #4f46e5, #6366f1) !important;
+    border: 1px solid rgba(165, 180, 252, 0.35) !important;
+    color: #fff !important;
+    border-radius: 12px !important;
+    font-weight: 700 !important;
+    box-shadow: 0 12px 28px -18px rgba(79, 70, 229, 0.9),
+                inset 0 1px 0 rgba(255, 255, 255, 0.16) !important;
+}
+.gradio-container button.primary:not(.accent-btn):hover,
+.gradio-container button[variant="primary"]:not(.accent-btn):hover {
+    background: linear-gradient(135deg, #4338ca, #818cf8) !important;
+    border-color: rgba(34, 211, 238, 0.5) !important;
+}
+.danger-btn, button.danger-btn {
+    background: rgba(127, 29, 29, 0.4) !important;
+    border: 1px solid rgba(248, 113, 113, 0.45) !important;
+    color: #fecaca !important;
+    font-weight: 700 !important;
+    backdrop-filter: blur(10px);
+    transition: background 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease !important;
+}
+.danger-btn:hover, button.danger-btn:hover {
+    background: rgba(185, 28, 28, 0.55) !important;
+    color: #fff1f2 !important;
+    box-shadow: 0 12px 32px -14px rgba(248, 113, 113, 0.7) !important;
+    transform: translateY(-1px) !important;
+}
+
+/* ---------- review & history studio modules ---------- */
+.review-card, .history-card {
+    padding: 18px 18px 16px !important;
+    border-radius: 22px !important;
+    margin-bottom: 14px !important;
+}
+.review-card .gr-group, .history-card .gr-group { border: none !important; background: transparent !important; }
+.shift-grid {
+    display: grid !important;
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+    gap: 6px !important;
+    margin-top: 4px !important;
+}
+.pill-btn, button.pill-btn {
+    min-width: 0 !important;
+    padding: 5px 4px !important;
+    font-size: 11px !important;
+    font-weight: 700 !important;
+    line-height: 1.2 !important;
+    border-radius: 999px !important;
+    border: 1px solid rgba(165, 180, 252, 0.28) !important;
+    background: rgba(30, 41, 59, 0.66) !important;
+    color: #c7d2fe !important;
+    box-shadow: none !important;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease !important;
+}
+.pill-btn:hover, button.pill-btn:hover {
+    background: rgba(99, 102, 241, 0.4) !important;
+    border-color: rgba(34, 211, 238, 0.55) !important;
+    color: #fff !important;
+    transform: translateY(-1px) !important;
+}
+.review-player, .history-preview {
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+    border-radius: 16px !important;
+    background: #020617 !important;
+    padding: 8px !important;
+    overflow: hidden;
+}
+.review-player video, .history-preview video {
+    width: 100% !important;
+    border-radius: 12px !important;
+    display: block;
+    background: #020617;
+}
+
+/* ---------- step plate ---------- */
+.bc-step {
+    position: relative;
+    overflow: hidden;
+    padding: 18px 20px 16px;
+    border-radius: 18px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(15, 23, 42, 0.58);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    color: var(--bc-text);
+    box-shadow: 0 22px 48px -32px rgba(2, 6, 23, 0.95),
+                inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+.bc-step::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 3px;
+    background: linear-gradient(180deg, var(--bc-cyan), var(--bc-indigo));
+}
+.bc-step-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 15px;
+    line-height: 1.35;
+}
+.bc-step-icon { font-size: 18px; }
+.bc-step-title { font-weight: 700; }
+.bc-step-counter {
+    display: inline-block;
+    margin-right: 6px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    letter-spacing: 0.05em;
+    color: #a5b4fc;
+    background: rgba(99, 102, 241, 0.18);
+    border: 1px solid rgba(99, 102, 241, 0.35);
+}
+.bc-step-detail {
+    margin-top: 6px;
+    color: var(--bc-muted);
+    font-size: 12.5px;
+    line-height: 1.45;
+}
+.bc-step-track {
+    height: 6px;
+    margin-top: 12px;
+    border-radius: 999px;
+    background: rgba(30, 41, 59, 0.8);
+    overflow: hidden;
+}
+.bc-step-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #22c55e, #22d3ee, #6366f1);
+    background-size: 200% 100%;
+    animation: bc-flow 2.4s linear infinite;
+    transition: width 0.45s ease;
+}
+@keyframes bc-flow {
+    0% { background-position: 0% 50%; }
+    100% { background-position: 200% 50%; }
+}
+.bc-step-dots { display: flex; gap: 6px; margin-top: 9px; }
+.bc-step-dot {
+    width: 22px;
+    height: 4px;
+    border-radius: 999px;
+    background: #1e293b;
+    transition: background 0.25s ease, box-shadow 0.25s ease;
+}
+.bc-step-dot-on {
+    background: linear-gradient(90deg, #6366f1, #22d3ee);
+    box-shadow: 0 0 10px rgba(34, 211, 238, 0.55);
+}
+
+/* ---------- clip cards ---------- */
+.bc-card-list, .bc-live-cards { display: flex; flex-direction: column; gap: 18px; }
+.bc-notice {
+    padding: 15px 18px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-left: 4px solid var(--bc-cyan);
+    border-radius: 16px;
+    background: rgba(15, 23, 42, 0.58);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    color: var(--bc-text);
+    line-height: 1.5;
+}
+.bc-clip-card {
+    position: relative;
+    overflow: hidden;
+    padding: 18px;
+    border-radius: 22px;
+    color: #f8fafc;
+}
+.bc-clip-card::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--bc-indigo), var(--bc-cyan));
+    opacity: 0.85;
+}
+.bc-clip-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+}
+.bc-clip-title { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.bc-clip-index { font-weight: 800; font-size: 16px; letter-spacing: 0.01em; }
+.bc-clip-name { color: var(--bc-muted); font-size: 13px; font-weight: 600; }
+.bc-clip-meta { display: flex; align-items: center; gap: 8px; }
+.bc-duration-badge {
+    padding: 4px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    color: #cbd5e1;
+    background: rgba(2, 6, 23, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.bc-score {
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    color: #fff;
+}
+.bc-score-high { background: linear-gradient(135deg, #059669, #22c55e); box-shadow: 0 0 20px rgba(34, 197, 94, 0.35); }
+.bc-score-mid { background: linear-gradient(135deg, #4f46e5, #818cf8); box-shadow: 0 0 20px rgba(99, 102, 241, 0.35); }
+.bc-score-low { background: linear-gradient(135deg, #475569, #64748b); }
+.bc-video-shell {
+    display: flex;
+    justify-content: center;
+    padding: 8px;
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: #020617;
+}
+.bc-clip-foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-top: 12px;
+}
+.bc-clip-mode {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #a5b4fc;
+}
+.bc-download {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 18px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 700;
+    color: #fff !important;
+    text-decoration: none !important;
+    background: linear-gradient(135deg, #2563eb, #6366f1);
+    border: 1px solid rgba(165, 180, 252, 0.35);
+    box-shadow: 0 12px 28px -16px rgba(99, 102, 241, 0.9);
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+.bc-download:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 16px 34px -14px rgba(34, 211, 238, 0.6);
+}
+.bc-post {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: rgba(2, 6, 23, 0.6);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.bc-post-text {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: 'Inter', 'Segoe UI', sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    color: #cbd5e1;
+}
+.bc-copy {
+    align-self: flex-start;
+    padding: 6px 12px;
+    border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(30, 41, 59, 0.72);
+    color: #e2e8f0;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+}
+.bc-copy:hover { border-color: #6366f1; color: #fff; }
+#pipeline-status { position: sticky; top: 8px; z-index: 2; }
+#live-clips video { max-width: 100%; }
+@media (max-width: 800px) {
+    .gradio-container { padding: 14px 12px 40px !important; }
+    #pipeline-status { position: static; }
+    .bc-clip-head, .bc-clip-foot { align-items: flex-start; }
+    .shift-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+}

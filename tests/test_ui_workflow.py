@@ -268,8 +268,8 @@ class WiringTests(unittest.TestCase):
 
     def test_existing_three_tabs_and_labels_survive(self):
         tabs = [block.label for block in app.demo.blocks.values() if type(block).__name__ == "Tab"]
-        self.assertEqual(tabs, ["🎥 Кадр и вебка", "💬 Субтитры и нарезка", "🤖 Нейросеть (LLM)",
-                               "🚜 Ферма каналов"])
+        self.assertEqual(tabs, ["⚡ Источник и нарезка", "🎨 Кадр, залипалка и мидролл",
+                               "💬 Субтитры и Telegram", "🤖 Нейросеть и 🚜 Ферма"])
         for label in ("Предпросмотр рамки вебки", "Пресет настроек", "Имя пресета"):
             self.assertIn(label, labels())
 

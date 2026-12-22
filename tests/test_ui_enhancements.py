@@ -47,33 +47,47 @@ def tab_labels():
             if type(block).__name__ == "Tab"]
 
 
-TAB_FRAME = "🎥 Кадр и вебка"
-TAB_SUBS = "💬 Субтитры и нарезка"
-TAB_LLM = "🤖 Нейросеть (LLM)"
-TAB_FARM = "🚜 Ферма каналов"
+TAB_SOURCE = "⚡ Источник и нарезка"
+TAB_FRAME = "🎨 Кадр, залипалка и мидролл"
+TAB_SUBS = "💬 Субтитры и Telegram"
+TAB_LLM = "🤖 Нейросеть и 🚜 Ферма"
 
 EXPECTED_TABS = {
+    TAB_SOURCE: [
+        "Профиль контента",
+        "Желаемая длина клипа (сек)",
+        "Порог сочности (Score min threshold)",
+        "Максимум клипов (0 = без ограничений)",
+        "Начало интервала (сек или MM:SS)",
+        "Конец интервала (сек или MM:SS)",
+        "Язык распознавания Whisper",
+        "Ревью кандидатов перед рендером",
+    ],
     TAB_FRAME: [
         "Формат клипа",
         "Позиция обрезки (Crop Offset)",
         "Режим компоновки кадра",
+        "Стиль залипалки",
         "Позиция веб-камеры в исходнике",
         "Высота веб-камеры (%)",
         "Зум веб-камеры",
         "Автоцентр вебки по лицу",
         "Смещение вебки по X (%)",
         "Смещение вебки по Y (%)",
+        "Умная уникализация клипов",
+        "Вставлять видео-мидролл в середину клипа",
+        "Путь к файлу интеграции (.mp4/.mov)",
     ],
     TAB_SUBS: [
         "Стиль субтитров",
         "Размер шрифта субтитров",
         "Отступ субтитров снизу MarginV (px)",
-        "Язык распознавания Whisper",
-        "Желаемая длина клипа (сек)",
-        "Порог сочности (Score min threshold)",
-        "Максимум клипов (0 = без ограничений)",
-        "Начало интервала (сек или MM:SS)",
-        "Конец интервала (сек или MM:SS)",
+        "Словарь замен для субтитров",
+        "Заголовок-хук LLM в кадре",
+        "Шаблон описания поста",
+        "Отправлять готовые клипы в Telegram",
+        "Токен Telegram-бота",
+        "Telegram Chat ID",
     ],
     TAB_LLM: [
         "Провайдер LLM",
@@ -81,6 +95,7 @@ EXPECTED_TABS = {
         "API Key провайдера",
         "Base URL (OpenAI-совместимый)",
         "Умный LLM-отбор моментов",
+        "Каналы стримеров (по одному URL в строке)",
     ],
 }
 
@@ -99,7 +114,7 @@ class BrandingTests(unittest.TestCase):
 
 class TabsTests(unittest.TestCase):
     def test_three_tabs_in_order(self):
-        self.assertEqual(tab_labels(), [TAB_FRAME, TAB_SUBS, TAB_LLM, TAB_FARM])
+        self.assertEqual(tab_labels(), [TAB_SOURCE, TAB_FRAME, TAB_SUBS, TAB_LLM])
 
     def test_every_setting_sits_in_its_own_tab(self):
         for tab, labels in EXPECTED_TABS.items():
