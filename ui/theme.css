@@ -189,20 +189,44 @@ body::after {
 
 /* ---------- glass cards ----------
    Cards stay overflow-visible so Gradio 6's in-flow dropdown option lists are
-   never clipped. Each card is its own stacking context (backdrop-filter), so
-   the card holding an open dropdown is raised with :focus-within / :has(). */
+   never clipped. backdrop-filter lives on the ::before pseudo-element, NOT on
+   the card itself: on the card it would become the containing block for
+   Gradio 6's position: fixed dropdown menus and make them jump to the card top.
+   The card only keeps position: relative (no transform, no filter). */
 .gradio-container .sub-card, .sub-card,
 .preset-panel,
 .review-card, .history-card, .bc-clip-card {
     position: relative;
     background: linear-gradient(135deg, rgba(255, 255, 255, 0.09), rgba(15, 23, 42, 0.35)) !important;
-    backdrop-filter: blur(22px) saturate(160%) !important;
-    -webkit-backdrop-filter: blur(22px) saturate(160%) !important;
     border: 1px solid rgba(255, 255, 255, 0.14) !important;
     border-top: 1px solid rgba(255, 255, 255, 0.28) !important;
     border-left-color: rgba(255, 255, 255, 0.20) !important;
     box-shadow: 0 24px 48px -12px rgba(0, 0, 0, 0.65),
                 inset 0 1px 1px rgba(255, 255, 255, 0.18) !important;
+}
+.gradio-container .sub-card::before,
+.gradio-container .preset-panel::before,
+.gradio-container .review-card::before,
+.gradio-container .history-card::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    backdrop-filter: blur(22px) saturate(160%);
+    -webkit-backdrop-filter: blur(22px) saturate(160%);
+    pointer-events: none;
+    z-index: 0;
+}
+/* .bc-clip-card has no dropdowns and uses ::before for its accent line */
+.bc-clip-card {
+    backdrop-filter: blur(22px) saturate(160%) !important;
+    -webkit-backdrop-filter: blur(22px) saturate(160%) !important;
+}
+/* Keep card content above the frosted pseudo-element without creating any
+   containing block for fixed dropdown menus. */
+.sub-card > *, .preset-panel > *, .review-card > *, .history-card > * {
+    position: relative;
+    z-index: 1;
 }
 /* Gradio 6 wraps every widget in its own surfaces; keep them invisible so the
    glass card is what shows through, not stacked opaque sub-panels. */
@@ -251,6 +275,11 @@ body::after {
                 inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
+}
+.sub-card .options, .sub-card ul.options, .sub-card [role="listbox"],
+.preset-panel .options, .preset-panel ul.options, .preset-panel [role="listbox"],
+.review-card [role="listbox"], .history-card [role="listbox"] {
+    z-index: 9999 !important;
 }
 .gradio-container .options li, .gradio-container ul.options li {
     color: var(--bc-text) !important;
