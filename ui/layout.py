@@ -102,7 +102,8 @@ def build_demo(app_module):
                                 value=a.PROFILES[a.DEFAULT_PROFILE]["label"],
                                 filterable=False,
                                 label="Профиль контента",
-                                info="Меняет отбор и критерии LLM, не геометрию или границы клипа"
+                                info="Авто определяет тип контента и вес экшена по расшифровке; "
+                                     "профиль меняет отбор и критерии LLM, не геометрию или границы клипа"
                             )
                             with gr.Row():
                                 target_length = gr.Slider(

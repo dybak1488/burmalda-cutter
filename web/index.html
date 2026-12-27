@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="BurmaldaCutter Studio — тёмная студия нарезки длинных стримов в вертикальные клипы с AI-субтитрами.">
+  <title>BurmaldaCutter Studio — нарезка стримов в клипы</title>
+  <link rel="stylesheet" href="/app/style.css">
+</head>
+<body>
+  <div class="studio-shell">
+    <header class="topbar">
+      <div class="brand-block">
+        <div class="brand-kicker">STREAM CUTTING STUDIO</div>
+        <h1 class="brand-title">BURMALDACUTTER</h1>
+        <p class="brand-sub">Длинный стрим → вертикальные клипы с AI-субтитрами. Whisper, LLM-отбор и FFmpeg в одном тёмном окне.</p>
+      </div>
+      <nav class="topnav" aria-label="Разделы студии">
+        <a class="pill is-active" href="#step-source">01 Источник</a>
+        <a class="pill" href="#step-cut">02 Нарезка</a>
+        <a class="pill" href="#step-style">03 Субтитры</a>
+        <a class="pill" href="#step-bg">04 Фон и Telegram</a>
+        <a class="pill" href="#step-clips">05 Клипы</a>
+        <a class="pill pill-ghost" href="/legacy" target="_blank" rel="noopener">Legacy UI</a>
+      </nav>
+    </header>
+
+    <main class="workspace">
+      <aside class="studio-left" aria-label="Плеер и превью">
+        <section class="card player-card">
+          <div class="player-head">
+            <div class="player-head-left">
+              <span class="rec-dot" aria-hidden="true"></span>
+              <span class="player-title" id="player_label">Превью</span>
+            </div>
+            <span class="player-kind" id="player_kind">нет файла</span>
+          </div>
+
+          <div class="phone-frame" id="dropzone" tabindex="0" role="button" aria-label="Загрузить видео или выбрать файл">
+            <video id="player_video" playsinline></video>
+            <div class="drop-overlay" id="drop_overlay">
+              <div class="drop-icon" aria-hidden="true">↓</div>
+              <div class="drop-title">Перетащите видео сюда</div>
+              <div class="drop-sub">MP4 · MKV · MOV · WEBM · TS</div>
+              <button type="button" class="btn btn-white btn-sm" id="upload_button">Выбрать файл</button>
+              <input type="file" id="upload_input" class="visually-hidden"
+                     accept=".mp4,.mkv,.mov,.webm,.m4v,.avi,.mpg,.mpeg,.ts,video/*">
+            </div>
+            <div class="phone-ratio">9:16</div>
+            <div class="phone-time" id="player_time">00:00 / 00:00</div>
+            <div class="still-layer hidden" id="still_layer">
+              <img id="still_image" alt="Стоп-кадр композиции">
+              <button type="button" class="btn btn-dark btn-sm still-close" id="still_close">Закрыть кадр</button>
+            </div>
+          </div>
+
+          <div class="player-controls">
+            <button type="button" class="btn btn-dark btn-sm" id="player_play">▶ Воспроизвести</button>
+            <button type="button" class="btn btn-dark btn-sm" id="player_mute">🔇 Звук</button>
+            <span class="player-current" id="player_current">Клип не выбран</span>
+          </div>
+
+          <div class="player-progress">
+            <div class="progress-track" aria-hidden="true">
+              <div class="progress-fill" id="job_progress_fill"></div>
+            </div>
+            <div class="progress-meta">
+              <span id="job_step_title">Готов к обработке</span>
+              <span class="mono" id="job_progress_pct">0%</span>
+            </div>
+            <div class="player-status" id="job_status">Загрузите видео, укажите путь на диске или выберите готовый клип.</div>
+          </div>
+
+          <div class="player-actions">
+            <button type="button" class="btn btn-white" id="check_frame_btn">Проверить кадр</button>
+            <button type="button" class="btn btn-danger-ghost" id="player_stop_btn">Стоп</button>
+          </div>
+
+          <div class="player-copy hidden" id="player_copy">
+            <div class="player-copy-head">
+              <span>Описание поста</span>
+              <button type="button" class="btn btn-white btn-xs" id="player_copy_btn">Копировать</button>
+            </div>
+            <pre id="player_post"></pre>
+          </div>
+        </section>
+
+        <section class="card side-card">
+          <div class="side-row">
+            <span class="side-label">Свободно на диске</span>
+            <span class="side-value" id="side_disk">—</span>
+          </div>
+          <div class="side-row">
+            <span class="side-label">Клипов в output</span>
+            <span class="side-value" id="side_clips">0</span>
+          </div>
+          <div class="side-row">
+            <span class="side-label">Пресетов</span>
+            <span class="side-value" id="side_presets">0</span>
+          </div>
+          <div class="side-note" id="side_note">Локальный запуск · файлы не уходят в облако</div>
+        </section>
+      </aside>
+
+      <section class="steps" aria-label="Шаги нарезки">
+        <article class="card step-card" id="step-source">
+          <header class="step-head">
+            <div class="step-num">01</div>
+            <div class="step-head-text">
+              <h2>ИСТОЧНИК И ПРЕСЕТЫ</h2>
+              <p>Загрузите запись, укажите путь на диске или вставьте ссылку. Сохраните любимую геометрию одним пресетом.</p>
+            </div>
+          </header>
+          <div class="step-body">
+            <div class="subsection">
+              <div class="subsection-head">
+                <h3>Пресеты настроек</h3>
+                <span class="hint" id="preset_status">Пресеты хранятся в presets.json</span>
+              </div>
+              <div class="preset-row">
+                <select id="preset_select" class="field" aria-label="Пресет настроек">
+                  <option value="">— выберите пресет —</option>
+                </select>
+                <input id="preset_name" class="field" type="text" placeholder="Имя нового пресета" aria-label="Имя пресета">
+                <button type="button" class="btn btn-white" id="preset_apply_btn">Применить</button>
+              </div>
+              <div class="preset-row">
+                <button type="button" class="btn btn-dark" id="preset_save_btn">Сохранить пресет</button>
+                <button type="button" class="btn btn-danger-ghost" id="preset_delete_btn">Удалить</button>
+                <label class="check-inline">
+                  <input type="checkbox" id="preset_confirm">
+                  <span>Подтверждаю перезапись / удаление</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="subsection">
+              <div class="subsection-head">
+                <h3>Готовый профиль оформления</h3>
+                <span class="hint">Быстрый старт под формат контента</span>
+              </div>
+              <div class="preset-row">
+                <select id="builtin_select" class="field" aria-label="Готовый профиль оформления">
+                  <option value="">— выберите профиль —</option>
+                </select>
+                <button type="button" class="btn btn-dark" id="builtin_apply_btn">Применить профиль</button>
+              </div>
+            </div>
+
+            <div class="subsection">
+              <div class="subsection-head">
+                <h3>Видео на диске и ссылка</h3>
+                <span class="hint" id="source_file_info">Файл ещё не выбран</span>
+              </div>
+              <div class="input-row">
+                <input id="local_path" class="field" type="text" placeholder="C:\Video\запись.mp4" aria-label="Путь к видео на диске">
+                <button type="button" class="btn btn-dark" id="local_path_btn">Показать в плеере</button>
+              </div>
+              <div class="input-row">
+                <input id="url_input" class="field" type="url" placeholder="https://www.youtube.com/watch?v=..." aria-label="Ссылка на видео">
+                <select id="url_quality" class="field field-sm" aria-label="Качество загрузки">
+                  <option value="1080p">1080p</option>
+                  <option value="720p">720p</option>
+                </select>
+                <button type="button" class="btn btn-white" id="url_download_btn">Скачать</button>
+              </div>
+              <div class="status-line" id="url_status">yt-dlp скачает ролик в downloads/ и подставит путь.</div>
+            </div>
+          </div>
+        </article>
+
+        <article class="card step-card" id="step-cut">
+          <header class="step-head">
+            <div class="step-num">02</div>
+            <div class="step-head-text">
+              <h2>НАРЕЗКА И КАНДИДАТЫ</h2>
+              <p>Выберите формат кадра, профиль контента и порог сочности. Кандидаты появятся здесь, если включить ревью.</p>
+            </div>
+          </header>
+          <div class="step-body">
+            <div class="subsection">
+              <div class="subsection-head">
+                <h3>Формат клипа</h3>
+                <span class="hint">1:1 и 16:9 всегда без вебки сверху</span>
+              </div>
+              <div class="mode-grid" id="format_cards">
+                <button type="button" class="mode-card is-active" data-format="9:16">
+                  <span class="mode-title">9:16</span>
+                  <span class="mode-sub">Shorts · Reels · TikTok</span>
+                </button>
+                <button type="button" class="mode-card" data-format="4:5">
+                  <span class="mode-title">4:5</span>
+                  <span class="mode-sub">Лента соцсетей</span>
+                </button>
+                <button type="button" class="mode-card" data-format="1:1">
+                  <span class="mode-title">1:1</span>
+                  <span class="mode-sub">Квадрат</span>
+                </button>
+                <button type="button" class="mode-card" data-format="16:9">
+                  <span class="mode-title">16:9</span>
+                  <span class="mode-sub">Широкий кадр</span>
+                </button>
+              </div>
+              <input type="hidden" id="clip_format" value="9:16">
+            </div>
+
+            <div class="subsection">
+              <div class="subsection-head">
+                <h3>Профиль контента</h3>
+                <span class="hint">Меняет критерии отбора LLM, не геометрию клипа</span>
+              </div>
+              <div class="mode-grid mode-grid-3" id="profile_cards"></div>
+              <input type="hidden" id="content_profile" value="game">
+            </div>
+
+            <div class="subsection">
+              <div class="subsection-head">
+                <h3>Отбор моментов</h3>
+                <span class="hint">Длина, порог и интервал исходника</span>
+              </div>
+              <div class="slider-grid">
+                <label class="slider-row">
+                  <span class="slider-label">Желаемая длина клипа <b id="target_length_val">40 сек</b></span>
+                  <input type="range" id="target_length" min="20" max="60" step="5" value="40">
+                </label>
+                <label class="slider-row">
+                  <span class="slider-label">Порог сочности (Score) <b id="juicy_threshold_val">75</b></span>
+                  <input type="range" id="juicy_threshold" min="50" max="95" step="1" value="75">
+                </label>
+                <label class="slider-row">
+                  <span class="slider-label">Максимум клипов <b id="max_clips_val">0 — без лимита</b></span>
+                  <input type="range" id="max_clips" min="0" max="30" step="1" value="0">
+                </label>
+              </div>
+              <div class="input-row">
+                <input id="range_start_input" class="field" type="text" placeholder="Начало интервала: 0 или 01:20" aria-label="Начало интервала">
+                <input id="range_end_input" class="field" type="text" placeholder="Конец интервала: 600 или 15:00" aria-label="Конец интервала">
+                <select id="whisper_language" class="field" aria-label="Язык распознавания Whisper"></select>
+              </div>
+            </div>
+
+            <div class="subsection">
+              <div class="subsection-head">
+                <h3>Компоновка кадра и веб-камера</h3>
+                <span class="hint">Кроп, режим и геометрия вебки</span>
+              </div>
+              <div class="input-row">
+                <select id="layout_mode" class="field" aria-label="Режим компоновки кадра"></select>
+                <select id="crop_offset" class="field" aria-label="Позиция обрезки"></select>
+              </div>
+              <div class="input-row">
+                <select id="webcam_pos" class="field" aria-label="Позиция веб-камеры"></select>
+              </div>
+              <div class="slider-grid">
+                <label class="slider-row">
+                  <span class="slider-label">Высота веб-камеры <b id="webcam_height_pct_val">30%</b></span>
+                  <input type="range" id="webcam_height_pct" min="20" max="40" step="5" value="30">
+                </label>
+                <label class="slider-row">
+                  <span class="slider-label">Зум веб-камеры <b id="webcam_zoom_val">1.35</b></span>
+                  <input type="range" id="webcam_zoom" min="1" max="2.2" step="0.05" value="1.35">
+                </label>
+                <label class="slider-row">
+                  <span class="slider-label">Смещение вебки X <b id="webcam_offset_x_val">0%</b></span>
+                  <input type="range" id="webcam_offset_x" min="0" max="100" step="1" value="0">
+                </label>
+                <label class="slider-row">
+                  <span class="slider-label">Смещение вебки Y <b id="webcam_offset_y_val">0%</b></span>
+                  <input type="range" id="webcam_offset_y" min="0" max="100" step="1" value="0">
+                </label>
+              </div>
+              <div class="toggle-row">
+                <label class="check-inline">
+                  <input type="checkbox" id="webcam_face_center">
+                  <span>Автоцентр вебки по лицу</span>
+                </label>
+                <label class="check-inline">
+                  <input type="checkbox" id="uniquify">
+                  <span>Умная уникализация клипов</span>
+                </label>
+                <label class="check-inline">
+                  <input type="checkbox" id="review_enabled">
+                  <span>Ревью кандидатов перед рендером</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="review-panel hidden" id="review_panel">
+              <div class="review-head">
+                <div>
+                  <h3>Кандидаты на рендер</h3>
+                  <div class="status-line" id="review_status">Отметьте нужные клипы и при необходимости сдвиньте границы.</div>
+                </div>
+                <div class="review-head-actions">
+                  <button type="button" class="btn btn-dark btn-sm" id="review_select_all">Выбрать все</button>
+                  <button type="button" class="btn btn-white btn-sm" id="review_render_btn">Рендерить выбранные</button>
+                </div>
+              </div>
+              <div class="review-list" id="review_list"></div>
+            </div>
+
+            <div class="action-row">
+              <button type="button" class="btn btn-white btn-lg" id="cut_btn">Нарезать клипы</button>
+              <button type="button" class="btn btn-danger-ghost btn-lg" id="stop_btn">Остановить</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="card step-card" id="step-style">
+          <header class="step-head">
+            <div class="step-num">03</div>
+            <div class="step-head-text">
+              <h2>СУБТИТРЫ И ОФОРМЛЕНИЕ</h2>
+              <p>Стиль субтитров, словарь замен, хук-заголовок и шаблон описания поста.</p>
+            </div>
+          </header>
+          <div class="step-body">
+            <div class="input-row">
+              <select id="subtitle_style" class="field" aria-label="Стиль субтитров"></select>
+              <label class="field-wrap">
+                <span class="field-label">Отступ субтитров MarginV, px</span>
+                <input id="margin_v" class="field" type="number" value="420" min="0" max="1800" step="10">
+              </label>
+            </div>
+            <label class="slider-row">
+              <span class="slider-label">Размер шрифта субтитров <b id="subtitle_font_size_val">68 px</b></span>
+              <input type="range" id="subtitle_font_size" min="40" max="110" step="2" value="68">
+            </label>
+            <div class="input-row">
+              <label class="field-wrap">
+                <span class="field-label">Секунда стоп-кадра (0 = 25% ролика)</span>
+                <input id="preview_seconds" class="field" type="number" value="0" min="0" step="0.5">
+              </label>
+            </div>
+            <label class="field-wrap">
+              <span class="field-label">Словарь замен для субтитров</span>
+              <textarea id="dictionary_text" class="field" rows="3" placeholder="ошибка -> исправление"></textarea>
+            </label>
+            <label class="field-wrap">
+              <span class="field-label">Шаблон описания поста</span>
+              <textarea id="post_template" class="field" rows="3" placeholder="Подпишитесь на канал! #шортс #стрим"></textarea>
+            </label>
+            <div class="toggle-row">
+              <label class="check-inline">
+                <input type="checkbox" id="burn_hook_title">
+                <span>Заголовок-хук LLM в кадре (первые 4 сек)</span>
+              </label>
+            </div>
+          </div>
+        </article>
+
+        <article class="card step-card" id="step-bg">
+          <header class="step-head">
+            <div class="step-num">04</div>
+            <div class="step-head-text">
+              <h2>ФОН И TELEGRAM</h2>
+              <p>Залипалка, партнёрский мидролл, нейросеть и доставка готовых клипов в Telegram.</p>
+            </div>
+          </header>
+          <div class="step-body">
+            <div class="subsection">
+              <div class="subsection-head">
+                <h3>Залипалка и мидролл</h3>
+                <span class="hint">Для режимов «Кадр + залипалка» и «Вебка + залипалка»</span>
+              </div>
+              <div class="input-row">
+                <select id="retention_style" class="field" aria-label="Стиль залипалки"></select>
+              </div>
+              <div class="toggle-row">
+                <label class="check-inline">
+                  <input type="checkbox" id="midroll_enabled">
+                  <span>Вставлять видео-мидролл в середину клипа</span>
+                </label>
+              </div>
+              <div class="input-row">
+                <input id="midroll_path" class="field" type="text" placeholder="C:\Video\midroll.mp4" aria-label="Путь к мидроллу">
+              </div>
+            </div>
+
+            <div class="subsection">
+              <div class="subsection-head">
+                <h3>Нейросеть и умный отбор</h3>
+                <span class="hint">Groq / Cerebras / OpenRouter — облако, Ollama — локально</span>
+              </div>
+              <div class="input-row">
+                <select id="llm_provider" class="field" aria-label="Провайдер LLM"></select>
+                <button type="button" class="btn btn-dark" id="llm_provider_btn">Подставить поля провайдера</button>
+              </div>
+              <div class="input-row">
+                <input id="llm_model" class="field" type="text" placeholder="Модель" aria-label="Модель LLM">
+                <input id="llm_base_url" class="field" type="url" placeholder="Base URL" aria-label="Base URL LLM">
+              </div>
+              <div class="input-row">
+                <input id="llm_key_input" class="field" type="password" placeholder="API Key провайдера (можно в .env)" aria-label="API Key LLM">
+              </div>
+              <div class="toggle-row">
+                <label class="check-inline">
+                  <input type="checkbox" id="use_llm">
+                  <span>Умный LLM-отбор моментов</span>
+                </label>
+                <label class="check-inline">
+                  <input type="checkbox" id="viral_hooks">
+                  <span>Вирусные хуки для заголовков</span>
+                </label>
+                <label class="check-inline">
+                  <input type="checkbox" id="llm_vision">
+                  <span>Показывать LLM кадры из видео (Vision)</span>
+                </label>
+              </div>
+              <label class="field-wrap">
+                <span class="field-label">Особые правила для LLM</span>
+                <textarea id="llm_custom_rules" class="field" rows="2" placeholder="например: сильнее любим эмоциональные моменты; заголовки до 40 символов"></textarea>
+              </label>
+            </div>
+
+            <div class="subsection">
+              <div class="subsection-head">
+                <h3>Доставка в Telegram</h3>
+                <span class="hint">Лимит Bot API — 49.5 МБ на файл</span>
+              </div>
+              <div class="toggle-row">
+                <label class="check-inline">
+                  <input type="checkbox" id="tg_enabled">
+                  <span>Отправлять готовые клипы в Telegram</span>
+                </label>
+              </div>
+              <div class="input-row">
+                <input id="tg_bot_token" class="field" type="password" placeholder="Токен Telegram-бота" aria-label="Токен Telegram-бота">
+                <input id="tg_chat_id" class="field" type="text" placeholder="Telegram Chat ID" aria-label="Telegram Chat ID">
+                <button type="button" class="btn btn-dark" id="tg_test_btn">Тест Telegram</button>
+              </div>
+              <div class="status-line" id="tg_status"></div>
+            </div>
+          </div>
+        </article>
+
+        <article class="card step-card" id="step-clips">
+          <header class="step-head">
+            <div class="step-num">05</div>
+            <div class="step-head-text">
+              <h2>ГОТОВЫЕ КЛИПЫ</h2>
+              <p>Готовые вертикальные клипы: откройте в плеере, скопируйте описание поста и скачайте MP4.</p>
+            </div>
+          </header>
+          <div class="step-body">
+            <div class="clips-toolbar">
+              <span class="hint" id="clips_status">Клипов пока нет.</span>
+              <div class="clips-toolbar-actions">
+                <button type="button" class="btn btn-dark btn-sm" id="clips_refresh_btn">Обновить список</button>
+                <button type="button" class="btn btn-dark btn-sm" id="open_folder_btn">Открыть папку output</button>
+              </div>
+            </div>
+            <div class="clips-grid" id="clips_grid"></div>
+          </div>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast-stack" id="toast_stack" aria-live="polite"></div>
+  <script src="/app/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,404 @@
+BurmaldaCutter — инвентаризация интерфейса
+==========================================
+
+Источник:
+- UI-разметка и все привязки событий: ui/layout.py (функция build_demo(app))
+- Обработчики и динамический HTML: app.py
+- CSS-селекторы: ui/theme.css
+- JS для ленты клипов: ui/clip_feed.js
+
+Всего Gradio-компонентов в layout.py: см. раздел 1-6.
+Явных elem_id только два: pipeline-status и live-clips.
+
+
+1. ЯВНЫЕ elem_id (HTML/JS-хуки)
+--------------------------------
+- pipeline-status  — gr.HTML, статус пайплайна (ui/layout.py:486; CSS ui/theme.css:736,740)
+- live-clips       — gr.HTML, лента готовых клипов, создаётся в make_clips_feed() (app.py:6262-6269; CSS ui/theme.css:737)
+- data-clip-id     — HTML-атрибут карточек клипов (app.py:6238; ui/clip_feed.js:8), не elem_id
+- bc-live-cards    — контейнер в html_template для js_on_load (app.py:6267; ui/clip_feed.js:4)
+
+JS/CSS-классы, завязанные на интерфейс:
+- bc-clip-card, bc-clip-head, bc-clip-title, bc-clip-index,
+  bc-clip-name, bc-clip-mode, bc-clip-meta, bc-duration-badge, bc-score,
+  bc-score-high/mid/low, bc-clip-tg, bc-video-shell, bc-clip-foot,
+  bc-download, bc-post, bc-post-text, bc-copy, bc-notice, bc-card-list
+- studio-header, left-panel, right-panel, preset-panel, sub-card, url-card,
+  panel-title, preset-status, action-row, accent-btn, danger-btn,
+  review-card, review-player, history-card, history-preview, shift-grid, pill-btn
+
+
+2. КНОПКИ (gr.Button)
+---------------------
+Служебные/пресеты:
+- preset_save_btn    — "💾 Сохранить"                      (layout.py:50)
+- preset_delete_btn  — "🗑 Удалить"                         (layout.py:51)
+- builtin_apply      — "Применить профиль"                  (layout.py:55)
+
+Вкладка «Источник и нарезка»:
+- url_download_btn   — "⬇️ Скачать"                         (layout.py:96)
+
+Вкладка «Кадр, залипалка и мидролл»:
+- preview_btn        — "👁 Проверить кадр"                  (layout.py:286)
+
+Вкладка «Субтитры и Telegram»:
+- tg_test_btn        — "📨 Тест Telegram"                   (layout.py:371)
+
+Вкладка «Нейросеть и Ферма»:
+- farm_start_btn     — "🚜 Запустить ферму"                 (layout.py:464)
+- farm_stop_btn      — "🛑 Остановить ферму"                (layout.py:465)
+- farm_refresh_btn   — "🔄 Обновить статус"                 (layout.py:471)
+
+Основные действия:
+- cut_btn            — "⚡ Нарезать клипы"                   (layout.py:479)
+- stop_btn           — "🛑 остановить бурмалду"             (layout.py:481)
+- open_folder_btn    — "📂 Открыть папку output"            (layout.py:490)
+
+Ревью кандидатов:
+- review_render      — "🎬 Рендерить выбранные"             (layout.py:511)
+- review_shift_buttons (8 шт., генерируются в цикле, layout.py:505-510):
+  * "Начало -2с", "Начало -1с", "Начало +1с", "Начало +2с"
+  * "Конец -2с", "Конец -1с", "Конец +1с", "Конец +2с"
+
+История output:
+- history_refresh      — "🔄 Обновить историю"               (layout.py:514)
+- history_open         — "📂 Открыть папку выбранного клипа" (layout.py:519)
+- history_delete       — "🗑 Удалить выбранный клип"         (layout.py:522)
+- history_edit_load    — "✂️ Загрузить для правки"           (layout.py:528)
+- history_rerender     — "🔄 Перерендерить с текущими настройками" (layout.py:536)
+- history_shift_buttons (8 шт., генерируются в цикле, layout.py:530-535):
+  * "Начало -2с", "Начало -1с", "Начало +1с", "Начало +2с"
+  * "Конец -2с", "Конец -1с", "Конец +1с", "Конец +2с"
+
+Динамические кнопки/ссылки в HTML (не gr.Button):
+- <button class="bc-copy"> "📋 Копировать" — в _post_copy_block() (app.py:4568-4578), onclick копирует .bc-post-text
+- <a class="bc-download" href=...> "📥 Скачать MP4" — в create_clips_feed_html() (app.py:6254)
+- <a class="studio-badge" href="/landing"> "🌐 Лендинг" — шапка (layout.py:23)
+
+
+3. ИНПУТЫ / ВИДЖЕТЫ ВВОДА
+--------------------------
+3.1 Файлы и источники (вкладка «Источник и нарезка»)
+- video_input         — gr.File            "Загрузите видео (MP4 / MKV / MOV)"        (layout.py:68)
+- local_path_input    — gr.Textbox         "…или полный путь к файлу на диске"        (layout.py:75)
+- url_input           — gr.Textbox         "Или ссылка на видео / VOD стрима (YouTube, Twitch, Kick)" (layout.py:83)
+- url_quality         — gr.Dropdown        "Качество" [1080p, 720p]                   (layout.py:89)
+
+3.2 Отбор моментов
+- content_profile     — gr.Dropdown        "Профиль контента"                         (layout.py:100)
+- target_length       — gr.Slider          "Желаемая длина клипа (сек)" 20..60 шаг 5   (layout.py:108)
+- juicy_threshold     — gr.Slider          "Порог сочности (Score min threshold)" 50..95 шаг 1 (layout.py:116)
+- max_clips           — gr.Number          "Максимум клипов (0 = без ограничений)"    (layout.py:124)
+- range_start_input   — gr.Textbox         "Начало интервала (сек или MM:SS)"         (layout.py:131)
+- range_end_input     — gr.Textbox         "Конец интервала (сек или MM:SS)"          (layout.py:137)
+- whisper_language    — gr.Dropdown        "Язык распознавания Whisper"               (layout.py:143)
+- review_enabled      — gr.Checkbox        "Ревью кандидатов перед рендером"          (layout.py:153)
+
+3.3 Кадр, залипалка, мидролл (вкладка «Кадр, залипалка и мидролл»)
+- clip_format         — gr.Dropdown        "Формат клипа" [9:16, 4:5, 1:1, 16:9]      (layout.py:166)
+- crop_offset         — gr.Dropdown        "Позиция обрезки (Crop Offset)"             (layout.py:173)
+- layout_mode         — gr.Dropdown        "Режим компоновки кадра"                    (layout.py:180)
+- retention_style     — gr.Dropdown        "Стиль залипалки"                           (layout.py:193)
+- webcam_pos          — gr.Dropdown        "Позиция веб-камеры в исходнике"            (layout.py:202)
+- webcam_height_pct   — gr.Slider          "Высота веб-камеры (%)" 20..40 шаг 5        (layout.py:212)
+- webcam_zoom         — gr.Slider          "Зум веб-камеры" 1.0..2.2 шаг 0.05          (layout.py:221)
+- webcam_face_center  — gr.Checkbox        "Автоцентр вебки по лицу"                   (layout.py:229)
+- webcam_offset_x     — gr.Slider          "Смещение вебки по X (%)" 0..100 шаг 1      (layout.py:235)
+- webcam_offset_y     — gr.Slider          "Смещение вебки по Y (%)" 0..100 шаг 1      (layout.py:244)
+- uniquify            — gr.Checkbox        "Умная уникализация клипов"                 (layout.py:254)
+- midroll_enabled     — gr.Checkbox        "Вставлять видео-мидролл в середину клипа" (layout.py:263)
+- midroll_path        — gr.Textbox         "Путь к файлу интеграции (.mp4/.mov)"       (layout.py:269)
+- preview_seconds     — gr.Number          "Секунда кадра (0 = 25 % ролика)"          (layout.py:279)
+
+3.4 Субтитры и Telegram (вкладка «Субтитры и Telegram»)
+- subtitle_style      — gr.Dropdown        "Стиль субтитров"                           (layout.py:306)
+- subtitle_font_size  — gr.Slider          "Размер шрифта субтитров" 40..110 шаг 2     (layout.py:313)
+- margin_v            — gr.Number          "Отступ субтитров снизу MarginV (px)"      (layout.py:321)
+- dictionary_text     — gr.Textbox         "Словарь замен для субтитров"               (layout.py:326)
+- burn_hook_title     — gr.Checkbox        "Заголовок-хук LLM в кадре"                 (layout.py:334)
+- post_template       — gr.Textbox         "Шаблон описания поста"                     (layout.py:340)
+- tg_enabled          — gr.Checkbox        "Отправлять готовые клипы в Telegram"       (layout.py:350)
+- tg_bot_token        — gr.Textbox(password)"Токен Telegram-бота"                      (layout.py:357)
+- tg_chat_id          — gr.Textbox         "Telegram Chat ID"                          (layout.py:364)
+
+3.5 Нейросеть и ферма (вкладка «Нейросеть и 🚜 Ферма»)
+- llm_provider        — gr.Dropdown        "Провайдер LLM"                             (layout.py:380)
+- llm_model           — gr.Textbox         "Модель"                                    (layout.py:388)
+- llm_key_input       — gr.Textbox(password)"API Key провайдера"                       (layout.py:393)
+- llm_base_url        — gr.Textbox         "Base URL (OpenAI-совместимый)"             (layout.py:400)
+- use_llm             — gr.Checkbox        "Умный LLM-отбор моментов"                  (layout.py:407)
+- llm_custom_rules    — gr.Textbox         "Особые правила для LLM"                    (layout.py:412)
+- viral_hooks         — gr.Checkbox        "Вирусные хуки для заголовков"              (layout.py:421)
+- llm_vision          — gr.Checkbox        "Показывать LLM кадры из видео (Vision)"    (layout.py:427)
+- farm_channels       — gr.Textbox         "Каналы стримеров (по одному URL в строке)" (layout.py:436)
+- farm_interval       — gr.Number          "Интервал проверки (сек)"                   (layout.py:447)
+- farm_capture        — gr.Number          "Запись эфира (сек)"                       (layout.py:450)
+- farm_quality        — gr.Dropdown        "Качество загрузки" [1080p, 720p]          (layout.py:453)
+- farm_stream_chunks  — gr.Checkbox        "Потоковая нарезка эфира кусками"          (layout.py:455)
+
+3.6 Пресеты (над вкладками)
+- preset_dropdown     — gr.Dropdown        "Пресет настроек"                           (layout.py:36)
+- preset_name_input   — gr.Textbox         "Имя пресета"                               (layout.py:43)
+- builtin_dropdown    — gr.Dropdown        "Готовый профиль оформления"                (layout.py:52)
+- preset_confirm      — gr.Checkbox        "Подтверждаю перезапись / удаление пресета" (layout.py:57)
+
+3.7 Ревью, история и ферма (правая панель)
+- review_selection    — gr.CheckboxGroup   "Кандидаты для рендера"                     (layout.py:499)
+- review_current      — gr.Dropdown        "Кандидат для сдвига границ"                (layout.py:501)
+- history_runs        — gr.Dropdown        "Запуск из истории"                         (layout.py:515)
+- history_selection   — gr.Dropdown        "Клип из истории"                           (layout.py:516)
+- history_confirm     — gr.Checkbox        "Подтверждаю удаление выбранного MP4"       (layout.py:520)
+- history_source      — gr.Textbox         "Исходник для перерендера"                  (layout.py:525)
+- farm_log            — gr.Textbox         "Журнал фермы" (interactive=False, но выводится) (layout.py:470)
+
+
+4. ВЫВОДЫ / ОТОБРАЖЕНИЕ
+------------------------
+- pipeline_status     — gr.HTML (elem_id="pipeline-status")  (layout.py:486)
+- pipeline_payload    — gr.HTML (visible=False, промежуточный payload) (layout.py:487)
+- clips_feed          — gr.HTML (elem_id="live-clips", из make_clips_feed()) (layout.py:488)
+- file_output         — gr.Files  "Файлы для скачивания"     (layout.py:493)
+- folder_status       — gr.Markdown                            (layout.py:491)
+- disk_status         — gr.Markdown                            (layout.py:492)
+- preset_status       — gr.Markdown                            (layout.py:59)
+- url_status          — gr.Markdown                            (layout.py:97)
+- preview_image       — gr.Image  "Предпросмотр рамки вебки"   (layout.py:287)
+- preview_composition — gr.Image  "Предпросмотр итоговой композиции" (layout.py:292)
+- preview_status      — gr.Markdown                            (layout.py:295)
+- preview_state       — gr.State (value=None)                  (layout.py:294)
+- tg_test_status      — gr.Markdown                            (layout.py:372)
+- farm_status         — gr.Markdown                            (layout.py:466)
+- farm_log            — gr.Textbox (см. 3.7)                   (layout.py:470)
+- review_status       — gr.Markdown                            (layout.py:496)
+- review_player       — gr.HTML                                (layout.py:503)
+- history_preview     — gr.HTML                                (layout.py:517)
+- history_files       — gr.Files  "История — скачать выбранный клип" (layout.py:518)
+- history_status      — gr.Markdown                            (layout.py:524)
+- history_edit_status — gr.Markdown                            (layout.py:538)
+- farm_timer          — gr.Timer(value=2.0, render=False)      (layout.py:626)
+
+
+5. СОБЫТИЯ (привязки в ui/layout.py)
+-------------------------------------
+5.1 Нарезка
+- cut_btn.click
+    fn=a.prepare_content_profile, inputs=[content_profile], outputs=[], queue=True
+    (layout.py:540-543) -> profile_event
+- profile_event.success
+    fn=a.prepare_workflow_options,
+    inputs=[review_enabled, dictionary_text, llm_custom_rules, post_template, viral_hooks],
+    outputs=[], queue=True (layout.py:545-549) -> workflow_event
+- workflow_event.success
+    fn=a.process_video,
+    inputs=[video_input, local_path_input, juicy_threshold, target_length, margin_v,
+            max_clips, range_start_input, range_end_input, clip_format, crop_offset,
+            layout_mode, webcam_pos, webcam_height_pct, webcam_zoom, webcam_offset_x,
+            webcam_offset_y, webcam_face_center, subtitle_style, subtitle_font_size,
+            whisper_language, use_llm, llm_provider, llm_model, llm_base_url,
+            llm_key_input, llm_vision, uniquify, burn_hook_title, viral_hooks,
+            retention_style, tg_enabled, tg_bot_token, tg_chat_id, midroll_enabled,
+            midroll_path],
+    outputs=[pipeline_payload, file_output] (layout.py:550-590) -> cut_event
+- pipeline_payload.change
+    fn=a.split_pipeline_payload, inputs=[pipeline_payload],
+    outputs=[pipeline_status, clips_feed], queue=False (layout.py:591-592)
+
+5.2 Ревью кандидатов
+- cut_event.then
+    fn=a.show_review, outputs=[review_selection, review_current, review_status, review_player]
+    (layout.py:601-602)
+- review_current.change
+    fn=a.review_preview, inputs=[review_current], outputs=[review_player], queue=False
+    (layout.py:603-604)
+- review_shift_buttons[*].click (8 кнопок)
+    fn=a.review_shift_handler(edge, delta),
+    inputs=[review_current, review_selection],
+    outputs=[review_selection, review_current, review_status, review_player]
+    (layout.py:605-608) -> review_event
+- review_render.click
+    fn=a.render_review_selection,
+    inputs=[review_selection] + render_settings,
+    outputs=[pipeline_payload, file_output] (layout.py:609-611)
+    где render_settings (layout.py:595-600):
+      clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
+      webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
+      subtitle_font_size, margin_v, dictionary_text, content_profile, uniquify,
+      burn_hook_title, viral_hooks, llm_custom_rules, post_template, retention_style,
+      tg_enabled, tg_bot_token, tg_chat_id, midroll_enabled, midroll_path
+
+5.3 Загрузка по URL
+- url_download_btn.click
+    fn=a.download_from_url, inputs=[url_input, url_quality],
+    outputs=[local_path_input, url_status, preview_state], queue=True
+    (layout.py:619-624) -> download_event
+
+5.4 Telegram и ферма
+- tg_test_btn.click
+    fn=a.send_telegram_test, inputs=[tg_bot_token, tg_chat_id], outputs=[tg_test_status]
+    (layout.py:638-639)
+- farm_start_btn.click
+    fn=a.start_farm, inputs=farm_inputs, outputs=[farm_status, farm_log] (layout.py:640-641)
+    где farm_inputs (layout.py:627-637):
+      farm_channels, farm_interval, farm_capture, farm_quality, content_profile,
+      target_length, juicy_threshold, max_clips, clip_format, crop_offset, layout_mode,
+      webcam_pos, webcam_height_pct, webcam_zoom, webcam_face_center, webcam_offset_x,
+      webcam_offset_y, subtitle_style, subtitle_font_size, margin_v, whisper_language,
+      dictionary_text, burn_hook_title, post_template, review_enabled, use_llm,
+      llm_provider, llm_model, llm_base_url, llm_key_input, llm_vision,
+      llm_custom_rules, viral_hooks, uniquify, retention_style, tg_enabled,
+      tg_bot_token, tg_chat_id, midroll_enabled, midroll_path, farm_stream_chunks
+- farm_stop_btn.click
+    fn=a.stop_farm, inputs=[], outputs=[farm_status, farm_log] (layout.py:642-643)
+- farm_refresh_btn.click
+    fn=a.refresh_farm_status, inputs=[], outputs=[farm_status, farm_log] (layout.py:644-645)
+- farm_timer.tick
+    fn=a.refresh_farm_status, inputs=[], outputs=[farm_status, farm_log], queue=False
+    (layout.py:646-647)
+
+5.5 Остановка
+- stop_btn.click
+    fn=a.stop_processing, inputs=[], outputs=[],
+    cancels=[profile_event, workflow_event, cut_event, review_event, rerender_event, download_event],
+    queue=True (layout.py:649-656)
+
+5.6 Пресеты
+- preset_save_btn.click
+    fn=a.ui_save_full_preset,
+    inputs=[preset_name_input, preset_confirm, content_profile, clip_format, crop_offset,
+            layout_mode, webcam_pos, webcam_height_pct, webcam_zoom, webcam_face_center,
+            webcam_offset_x, webcam_offset_y, subtitle_style, subtitle_font_size,
+            margin_v, uniquify, burn_hook_title, viral_hooks, retention_style],
+    outputs=[preset_dropdown, preset_status, preset_confirm] (layout.py:658-682)
+- preset_delete_btn.click
+    fn=a.ui_delete_full_preset, inputs=[preset_dropdown, preset_confirm],
+    outputs=[preset_dropdown, preset_status, preset_confirm] (layout.py:684-688)
+- preset_dropdown.change
+    fn=a.ui_apply_full_preset, inputs=[preset_dropdown],
+    outputs=[clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct,
+             webcam_zoom, webcam_face_center, webcam_offset_x, webcam_offset_y,
+             subtitle_style, subtitle_font_size, margin_v, uniquify, burn_hook_title,
+             viral_hooks, retention_style, content_profile, preset_status]
+    (layout.py:690-713)
+- builtin_apply.click
+    fn=a.ui_apply_builtin, inputs=[builtin_dropdown],
+    outputs=preset_widgets + [content_profile, preset_status] (layout.py:719-720)
+    где preset_widgets (layout.py:715-718):
+      clip_format, crop_offset, layout_mode, webcam_pos, webcam_height_pct, webcam_zoom,
+      webcam_face_center, webcam_offset_x, webcam_offset_y, subtitle_style,
+      subtitle_font_size, margin_v, uniquify, burn_hook_title, viral_hooks, retention_style
+
+5.7 Провайдер LLM
+- llm_provider.change
+    fn=a.llm_provider_fields, inputs=[llm_provider],
+    outputs=[llm_model, llm_base_url, llm_key_input] (layout.py:472-476)
+
+5.8 Предпросмотр кадра
+- preview_settings (layout.py:722-724):
+    clip_format, layout_mode, crop_offset, webcam_pos, webcam_height_pct, webcam_zoom,
+    webcam_offset_x, webcam_offset_y, webcam_face_center, margin_v, retention_style
+- preview_outputs (layout.py:725):
+    preview_image, preview_composition, preview_status, preview_state
+- preview_btn.click
+    fn=a.refresh_preview,
+    inputs=[video_input, local_path_input, preview_seconds, preview_state] + preview_settings,
+    outputs=preview_outputs, concurrency_id="still-preview", concurrency_limit=1
+    (layout.py:726-728)
+- gr.on(triggers=[w.change for w in preview_settings])
+    fn=a.redraw_preview, inputs=[preview_state] + preview_settings,
+    outputs=preview_outputs, trigger_mode="always_last",
+    concurrency_id="still-preview", concurrency_limit=1 (layout.py:729-731)
+- gr.on(triggers=[video_input.change, preview_seconds.change, local_path_input.submit])
+    fn=a.refresh_preview,
+    inputs=[video_input, local_path_input, preview_seconds, preview_state] + preview_settings,
+    outputs=preview_outputs, trigger_mode="always_last",
+    concurrency_id="still-preview", concurrency_limit=1 (layout.py:732-736)
+- local_path_input.input
+    fn=a.invalidate_preview, outputs=preview_outputs, queue=False (layout.py:737)
+
+5.9 Папка output, история
+- open_folder_btn.click
+    fn=a.open_output_folder, inputs=[], outputs=[folder_status] (layout.py:739-743)
+    .then(fn=a.disk_free_summary, outputs=[disk_status])
+- history_refresh.click
+    fn=a.refresh_output_history, inputs=[history_runs],
+    outputs=[history_runs, history_status] (layout.py:744-745)
+- demo.load
+    fn=a.refresh_output_history, outputs=[history_runs, history_status] (layout.py:746)
+- demo.load
+    fn=a.disk_free_summary, outputs=[disk_status] (layout.py:747)
+- cut_event.then / review_event.then / rerender_event.then
+    fn=a.refresh_output_history, inputs=[history_runs],
+    outputs=[history_runs, history_status] (layout.py:748-750)
+    и fn=a.disk_free_summary, outputs=[disk_status] (layout.py:751)
+- history_runs.change
+    fn=a.history_clip_choices, inputs=[history_runs], outputs=[history_selection] (layout.py:752-753)
+- history_selection.change
+    fn=a.show_history_clip, inputs=[history_selection],
+    outputs=[history_preview, history_files] (layout.py:754-755)
+- history_open.click
+    fn=a.open_history_folder, inputs=[history_selection], outputs=[history_status] (layout.py:756-757)
+- history_delete.click
+    fn=a.delete_history_clip, inputs=[history_selection, history_confirm],
+    outputs=[history_status, history_confirm, history_selection, history_preview,
+             history_files, history_runs] (layout.py:758-760)
+- history_edit_load.click
+    fn=a.load_history_edit, inputs=[history_selection, history_source],
+    outputs=[history_edit_status] (layout.py:612-613)
+- history_shift_buttons[*].click (8 кнопок)
+    fn=a.history_shift_handler(edge, delta), outputs=[history_edit_status]
+    (layout.py:614-615)
+- history_rerender.click
+    fn=a.rerender_history_clip, inputs=render_settings,
+    outputs=[pipeline_payload, file_output] (layout.py:616-618) -> rerender_event
+
+
+6. ФУНКЦИИ app.py, ПРИВЯЗАННЫЕ К ИНТЕРФЕЙСУ
+--------------------------------------------
+Обработчики событий:
+- prepare_content_profile    (app.py:265)  — cut_btn.click
+- prepare_workflow_options   (app.py:311)  — profile_event.success
+- process_video              (app.py:5624) — workflow_event.success
+- split_pipeline_payload     (app.py:6170) — pipeline_payload.change
+- show_review                (app.py:4613) — cut_event.then
+- review_preview             (app.py:4604) — review_current.change
+- review_shift_handler       (app.py:4646) — кнопки сдвига в ревью
+- render_review_selection    (app.py:4669) — review_render.click
+- load_history_edit          (app.py:4710) — history_edit_load.click
+- history_shift_handler      (app.py:4654) — кнопки сдвига в истории
+- rerender_history_clip      (app.py:4766) — history_rerender.click
+- download_from_url          (app.py:6357) — url_download_btn.click
+- send_telegram_test         (app.py:7037) — tg_test_btn.click
+- start_farm                 (app.py:6918) — farm_start_btn.click
+- stop_farm                  (app.py:7017) — farm_stop_btn.click
+- refresh_farm_status        (app.py:7029) — farm_refresh_btn.click + farm_timer.tick
+- stop_processing            (app.py:445)  — stop_btn.click
+- ui_save_full_preset        (app.py:4400) — preset_save_btn.click
+- ui_delete_full_preset      (app.py:4410) — preset_delete_btn.click
+- ui_apply_full_preset       (app.py:4417) — preset_dropdown.change
+- ui_apply_builtin           (app.py:4392) — builtin_apply.click
+- refresh_preview            (app.py:4152) — preview_btn.click + gr.on(...)
+- redraw_preview             (app.py:3988) — gr.on(preview_settings.change)
+- invalidate_preview         (app.py:4159) — local_path_input.input
+- open_output_folder         (app.py:4427) — open_folder_btn.click
+- disk_free_summary          (app.py:826)  — open_folder_btn.then, demo.load, финиш нарезки
+- refresh_output_history     (app.py:4445) — history_refresh, demo.load, финиш нарезки
+- history_clip_choices       (app.py:4462) — history_runs.change
+- show_history_clip          (app.py:4483) — history_selection.change
+- open_history_folder        (app.py:4498) — history_open.click
+- delete_history_clip        (app.py:4505) — history_delete.click
+- llm_provider_fields        (app.py:1059) — llm_provider.change
+
+Функции, вызываемые при сборке UI (не события):
+- face_detection_available   (app.py:3432) — layout.py:30
+- preset_choices             (app.py:4308) — layout.py:37
+- make_clips_feed            (app.py:6262) — layout.py:488
+- llm_api_key                (app.py:1051) — layout.py:408
+- llm_provider_defaults / LLM_PROVIDERS, PROFILES, CONTENT_PROFILE_LABELS,
+  SUBTITLE_PRESETS, DEFAULT_SUBTITLE_STYLE, RETENTION_STYLES, BUILTIN_LAYOUTS,
+  PRESET_FALLBACKS — значения/choices для виджетов
+
+Функции, генерирующие HTML интерфейса:
+- _post_copy_block           (app.py:4568) — кнопка «📋 Копировать» в карточках
+- _review_player_html        (app.py:4581) — HTML-плеер ревью
+- create_clips_feed_html     (app.py:6205) — карточки клипов (bc-clip-card, data-clip-id)
+- make_clips_feed            (app.py:6262) — gr.HTML с elem_id="live-clips" и js_on_load
