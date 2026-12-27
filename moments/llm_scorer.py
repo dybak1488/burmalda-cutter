@@ -252,7 +252,8 @@ def _endpoint_matches(url: str, domains) -> bool:
 
 
 def _is_local_endpoint(url: str) -> bool:
-    return _endpoint_host(url) in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+    return _endpoint_host(url) in {"localhost", "127.0.0.1", "0.0.0.0", "::1",
+                                   "host.docker.internal"}
 
 
 def _format_mmss(seconds: float) -> str:

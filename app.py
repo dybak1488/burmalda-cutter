@@ -5340,7 +5340,13 @@ def preferred_server_port():
     return port if 0 < port <= 65535 else DEFAULT_SERVER_PORT
 
 
-def first_free_port(start, attempts=20):
+def preferred_server_host():
+    """Bind address from GRADIO_SERVER_NAME, else loopback for local desktop use."""
+    host = (os.environ.get("GRADIO_SERVER_NAME") or "").strip()
+    return host or "127.0.0.1"
+
+
+def first_free_port(start, attempts=20, host="127.0.0.1"):
     """Windows reserves port ranges (Hyper-V, WSL, Docker), so 7860 can be unbindable while idle.
 
     The probe binds the socket itself, which is what actually fails on a reserved range.
@@ -5350,7 +5356,7 @@ def first_free_port(start, attempts=20):
             break
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             try:
-                probe.bind(("127.0.0.1", candidate))
+                probe.bind((host, candidate))
             except OSError:
                 continue
             return candidate
@@ -5366,7 +5372,7 @@ def build_launch_kwargs(output_directory):
     it is switched off only where an older build exposes a `reload` flag.
     """
     kwargs = {
-        "server_name": "127.0.0.1",
+        "server_name": preferred_server_host(),
         "server_port": preferred_server_port(),
         "share": False,
         "allowed_paths": [output_directory],
@@ -5418,8 +5424,10 @@ if __name__ == "__main__":
     # One job at a time: two parallel renders on a long stream fight for the CPU and
     # memory, which is exactly when the page starts timing out.
     launch_kwargs = build_launch_kwargs(output_directory)
-    launch_kwargs["server_port"] = first_free_port(launch_kwargs["server_port"])
-    base_url = f"http://127.0.0.1:{launch_kwargs['server_port']}"
+    server_host = launch_kwargs["server_name"]
+    launch_kwargs["server_port"] = first_free_port(launch_kwargs["server_port"], host=server_host)
+    display_host = "127.0.0.1" if server_host in ("0.0.0.0", "::") else server_host
+    base_url = f"http://{display_host}:{launch_kwargs['server_port']}"
     print(f"BurmaldaCutter Studio: {base_url}/app")
     print(f"BurmaldaCutter legacy Gradio: {base_url}/ (или {base_url}/legacy)")
     demo.queue(default_concurrency_limit=1, status_update_rate="auto").launch(**launch_kwargs)

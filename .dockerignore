@@ -1,0 +1,57 @@
+# Git и редакторы
+.git
+.gitignore
+.idea/
+.vscode/
+
+# Виртуальные окружения и кэши Python
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.zwork/
+
+# Секреты и локальные настройки
+.env
+.env.local
+*.key
+presets.json
+
+# Рабочие каталоги, кэш и скачанные/сгенерированные медиа
+.cache/
+gradio/
+gradio_tmp/
+downloads/
+output/
+retention_bg/
+*.log
+*.tmp
+*.partial.mp4
+*.part
+*.ytdl
+
+# Медиафайлы (исходники, клипы, аудио, субтитры)
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+*.m4v
+*.wav
+*.mp3
+*.ass
+
+# Windows-бинарники (в Linux-контейнере используется ffmpeg из apt)
+*.exe
+*.dll
+*.bat
+
+# Документация и артефакты разработки
+ui_inventory.txt
+tests/

@@ -91,6 +91,37 @@ Hyper-V и WSL), сервер сам возьмёт следующий своб�
 
 ---
 
+## 🐳 Быстрый старт (Docker / Linux / macOS)
+
+Нужен только [Docker Desktop](https://www.docker.com/products/docker-desktop/) или Docker Engine с плагином Compose. Python, FFmpeg, yt-dlp, OpenCV, moderngl и шрифты для субтитров устанавливаются внутрь образа.
+
+```bash
+git clone <url-репозитория> BurmaldaCutter
+cd BurmaldaCutter
+cp .env.example .env      # необязательно: можно оставить пустым и вписать ключи позже
+docker compose up --build
+```
+
+> В Windows PowerShell вместо `cp` используйте `Copy-Item .env.example .env`. Без `.env` контейнер тоже запустится — будет доступен встроенный математический скоринг без LLM.
+
+После сборки откройте:
+
+- новая тёмная студия — `http://localhost:7860/app`
+- старый Gradio — `http://localhost:7860/`
+
+Что важно знать:
+
+- Сервер внутри контейнера слушает `0.0.0.0:7860`; порт на хосте задаётся переменной `HOST_PORT` (например, `HOST_PORT=8080 docker compose up --build`).
+- Локальные папки монтируются в контейнер: `output/` (готовые клипы и история), `.cache/` (кэш анализа/LLM и скачанная модель Whisper в `.cache/huggingface`), `downloads/`, `gradio_tmp/`, `retention_bg/`.
+- Первый запуск скачает модель Whisper `small` (~500 МБ) в `.cache/huggingface` — дальше она переиспользуется.
+- Если нужна локальная Ollama на хосте, укажите в UI Base URL `http://host.docker.internal:11434/v1/chat/completions`.
+- Остановить: `Ctrl+C`, затем `docker compose down` (данные в примонтированных папках сохраняются).
+- На Linux контейнер работает от `root`, поэтому недостающие папки для volumes создаются автоматически и доступны для записи. Созданные в них файлы будут принадлежать `root`; при необходимости верните владельца: `sudo chown -R "$USER:$USER" output .cache downloads gradio_tmp retention_bg`. На системах с SELinux (Fedora/RHEL) при отказе доступа к томам добавьте суффикс `:z` к путям в `docker-compose.yml`.
+- Для `.env` с `required: false` нужен Docker Compose v2.24+ (актуальный Docker Desktop подходит).
+- GPU-рендер залипалок через moderngl в контейнере по умолчанию отключён (`BURMALDA_RETENTION_GPU=0`), используется автоматический CPU-фолбэк. Для GPU задайте `BURMALDA_RETENTION_GPU=1` в `.env` и пробросьте GPU в compose.
+
+---
+
 ## 🤖 LLM-отбор моментов
 
 Работает и без интернета, и с облаком — переключается в аккордеоне **«🤖 LLM-отбор моментов»**.
@@ -170,8 +201,11 @@ ollama pull qwen3:4b
 BurmaldaCutter/
 ├─ app.py                                     # фасад и оркестратор пайплайна: UI, workflow, анализ
 ├─ requirements.txt
-├─ run.bat                                    # запуск через .venv
-├─ .env.example                               # шаблон ключей LLM
+├─ Dockerfile                                  # образ Python 3.12 + FFmpeg и системные зависимости
+├─ docker-compose.yml                          # запуск с пробросом порта и volumes
+├─ .dockerignore
+├─ run.bat                                    # запуск через .venv (Windows)
+├─ .env.example                               # шаблон ключей LLM и настроек
 ├─ presets.json                               # ваши пресеты настроек (создаётся, в .gitignore)
 ├─ moments/                                   # модули пайплайна и вспомогательные сервисы
 │  ├─ subtitles.py                            # пресеты субтитров, ASS-разметка и караоке
@@ -191,7 +225,7 @@ BurmaldaCutter/
 ├─ models/
 │  └─ face_detection_yunet_2023mar.onnx       # детектор лиц (232 КБ)
 ├─ ffmpeg.exe                                 # положить самому (в .gitignore)
-├─ .cache/                                    # кэш анализа и вердиктов (создаётся)
+├─ .cache/                                    # кэш анализа/вердиктов и модель Whisper в huggingface/ (создаётся)
 ├─ gradio_tmp/                                # загрузки Gradio (создаётся, чистится при старте)
 ├─ downloads/                                 # видео по URL (создаётся, чистится при старте)
 └─ output/                                    # готовые клипы и .history (создаётся)
@@ -262,7 +296,7 @@ BurmaldaCutter/
 
 ## 📝 Заметки и ограничения
 
-- Проверено на **Windows 10/11**; Linux/macOS скорее всего заведутся, но не тестировались.
+- Нативная проверка — **Windows 10/11**; для Linux/macOS/серверов предусмотрен запуск через Docker Compose (образ на `python:3.12-slim-bookworm`).
 - Кодирование **только CPU (libx264)** — сознательно, ради предсказуемости и качества; `-preset veryfast` при `crf 22` заметно ускоряет рендер без видимой разницы на клипах для соцсетей.
 - Режим **«Вебка сверху»**: нижний кадр всегда центрирован (трекинг туда не применяется, иначе камера уезжает в оверлей вебки и стример дублируется), блоки разделены полосой 4 px `#0f172a`, итоговая высота остаётся ровно целевой.
 - Авто-трекинг в обычном кропе игнорирует лица внутри зоны вебки: селфи стримера — самое крупное и стабильное лицо в кадре, но не то, за чем должна ехать камера.

@@ -10,7 +10,8 @@ import app
 class EndpointTests(unittest.TestCase):
     def test_local_endpoint_uses_hostname_not_substrings(self):
         for url in ("http://localhost:11434/api", "http://127.0.0.1:11434",
-                    "http://0.0.0.0:11434", "http://[::1]:11434"):
+                    "http://0.0.0.0:11434", "http://[::1]:11434",
+                    "http://host.docker.internal:11434/v1"):
             self.assertTrue(app._is_local_endpoint(url), url)
         for url in ("https://localhost.example.com/v1", "https://example.com/?localhost",
                     "https://127.0.0.1.example.com", "not a url"):
